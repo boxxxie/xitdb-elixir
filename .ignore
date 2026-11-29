@@ -1,0 +1,2 @@
+# Hide quarantined/archived Conductor tracks from ripgrep (rg), fd, ag, etc.
+conductor/archive/
