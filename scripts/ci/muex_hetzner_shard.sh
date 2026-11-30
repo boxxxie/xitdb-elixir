@@ -162,10 +162,8 @@ ssh ${SSH_OPTS} "root@${SERVER_IP}" "
     exit 1
   fi
   if ! python3 -c 'import duckdb' 2>/dev/null && ! command -v duckdb >/dev/null 2>&1; then
-    curl -fsSL https://github.com/duckdb/duckdb/releases/latest/download/duckdb_cli-linux-amd64.zip -o /tmp/duckdb.zip
-    python3 -c 'import zipfile; zipfile.ZipFile("/tmp/duckdb.zip").extract("duckdb", "/usr/local/bin")'
+    curl -fsSL https://github.com/duckdb/duckdb/releases/latest/download/duckdb-cli-linux-amd64.tar.gz | tar -xz -C /usr/local/bin duckdb
     chmod +x /usr/local/bin/duckdb
-    rm -f /tmp/duckdb.zip
   fi
   python3 scripts/ci/muex_parquet.py to-parquet \
     --input .tmp/muex_${SHARD_NAME}.json \
