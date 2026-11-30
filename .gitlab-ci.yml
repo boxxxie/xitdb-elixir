@@ -5,8 +5,70 @@ stages:
 
 variables:
   MUEX_FAIL_AT: "75"
-  MUEX_SERVER_TYPE: "cpx62"
-  MUEX_SNAPSHOT: "xitdb-muex-base"
+  MUEX_SERVER_TYPE: "cx43"
+  MUEX_SNAPSHOT: "462520062"
+
+muex:smoke:
+  stage: muex
+  timeout: 15m
+  variables:
+    SHARD_NAME: "smoke"
+    SHARD_FILES: "lib/xitdb/fallback.ex"
+    MUEX_TEST_PATHS: "test/xitdb/fallback_test.exs"
+    MUEX_DEADLINE_MIN: "5"
+    MUEX_TIMEOUT_MS: "5000"
+    MUEX_CONCURRENCY: "8"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUEX_CLEANUP == "1"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+      allow_failure: true
+    - if: '$CI_COMMIT_BRANCH'
+      when: manual
+      allow_failure: true
+  script:
+    - bash scripts/ci/muex_hetzner_shard.sh
+  after_script:
+    - bash scripts/ci/muex_hetzner_cleanup.sh
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - .tmp/muex_*.parquet
+      - .tmp/summary_*.tsv
+
+muex:smoke-merge:
+  stage: merge
+  needs:
+    - job: muex:smoke
+      artifacts: true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUEX_CLEANUP == "1"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+    - if: '$CI_COMMIT_BRANCH'
+      when: manual
+  script:
+    - |
+      set +e
+      python3 scripts/ci/muex_parquet.py merge \
+        --inputs .tmp/muex_*.parquet \
+        --parquet .tmp/muex-smoke-report.parquet \
+        --summary .tmp/summary_by_file.tsv \
+        --fail-at "${MUEX_FAIL_AT}"
+      rc=$?
+      set -e
+      [ -f .tmp/summary_by_file.tsv ] && cat .tmp/summary_by_file.tsv
+      rm -f .tmp/muex_smoke.parquet .tmp/summary_smoke.tsv || true
+      exit "${rc}"
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - .tmp/muex-smoke-report.parquet
+      - .tmp/summary_by_file.tsv
 
 muex:shard:
   stage: muex
@@ -63,13 +125,17 @@ muex:merge:
       when: manual
   script:
     - |
+      set +e
       python3 scripts/ci/muex_parquet.py merge \
         --inputs .tmp/muex_*.parquet \
         --parquet .tmp/muex-report.parquet \
         --summary .tmp/summary_by_file.tsv \
         --fail-at "${MUEX_FAIL_AT}"
+      rc=$?
+      set -e
+      [ -f .tmp/summary_by_file.tsv ] && cat .tmp/summary_by_file.tsv
       rm -f .tmp/muex_*.parquet .tmp/summary_*.tsv || true
-      cat .tmp/summary_by_file.tsv
+      exit "${rc}"
   artifacts:
     when: always
     expire_in: 30 days

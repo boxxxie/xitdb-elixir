@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Runs one sharded `mix muex` job on an ephemeral Hetzner cpx62 VM baked from
-# snapshot `xitdb-muex-base`, converts the JSON report to ZSTD Parquet, deletes
-# the raw JSON, and copies only the Parquet + TSV summary back to the CI job.
+# Runs one sharded `mix muex` job on an ephemeral Hetzner cx43 VM baked from
+# snapshot `462520062` (`xitdb-muex-cx43`), converts the JSON report to ZSTD
+# Parquet, deletes the raw JSON, and copies only the Parquet + TSV summary back
+# to the CI job.
 
 : "${HCLOUD_TOKEN:?HCLOUD_TOKEN must be set in GitLab CI variables}"
 : "${CI_JOB_ID:?CI_JOB_ID must be set}"
@@ -12,9 +13,10 @@ set -euo pipefail
 
 SERVER_NAME="muex-${CI_JOB_ID}"
 KEY_NAME="muex-key-${CI_JOB_ID}"
-SNAPSHOT_REF="${MUEX_SNAPSHOT:-xitdb-muex-base}"
-SERVER_TYPE="${MUEX_SERVER_TYPE:-cpx62}"
+SNAPSHOT_REF="${MUEX_SNAPSHOT:-462520062}"
+SERVER_TYPE="${MUEX_SERVER_TYPE:-cx43}"
 LOCATIONS="${MUEX_LOCATIONS:-fsn1 nbg1 hel1}"
+TEST_PATHS="${MUEX_TEST_PATHS:-test/**/*_test.exs,test/**/*_spec.exs}"
 DEADLINE_MIN="${MUEX_DEADLINE_MIN:-90}"
 CONCURRENCY="${MUEX_CONCURRENCY:-16}"
 TIMEOUT_MS="${MUEX_TIMEOUT_MS:-20000}"
@@ -50,12 +52,19 @@ SERVER_IP="$(hcloud server ip "${SERVER_NAME}")"
 SSH_OPTS="-i ${KEY_FILE} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5"
 
 echo "Waiting for SSH on ${SERVER_IP}..."
+SSH_READY=0
 for _ in $(seq 1 30); do
   if ssh ${SSH_OPTS} "root@${SERVER_IP}" true 2>/dev/null; then
+    SSH_READY=1
     break
   fi
   sleep 2
 done
+
+if [ "${SSH_READY}" -ne 1 ]; then
+  echo "ERROR: Timed out waiting for SSH on ${SERVER_NAME} (${SERVER_IP})" >&2
+  exit 1
+fi
 
 # Dead-man's switch: auto-poweroff VM after 115 minutes even if CI runner dies.
 ssh ${SSH_OPTS} "root@${SERVER_IP}" \
@@ -82,7 +91,7 @@ ssh ${SSH_OPTS} "root@${SERVER_IP}" "
   mix compile --warnings-as-errors
   mix muex \
     --files '${SHARD_FILES}' \
-    --test-paths 'test/**/*_test.exs,test/**/*_spec.exs' \
+    --test-paths '${TEST_PATHS}' \
     --mirror native,credo \
     --coverage-guided \
     --preset ash \
@@ -90,9 +99,11 @@ ssh ${SSH_OPTS} "root@${SERVER_IP}" "
     --concurrency ${CONCURRENCY} \
     --timeout ${TIMEOUT_MS} \
     --deadline-minutes ${DEADLINE_MIN} \
-    --fail-at 0 \
-    --format json \
-    --output .tmp/muex_${SHARD_NAME}.json || true
+    --format json > .tmp/muex_${SHARD_NAME}.json || true
+  if [ ! -s .tmp/muex_${SHARD_NAME}.json ]; then
+    echo 'ERROR: mix muex produced no JSON output for shard ${SHARD_NAME}' >&2
+    exit 1
+  fi
   python3 scripts/ci/muex_parquet.py to-parquet \
     --input .tmp/muex_${SHARD_NAME}.json \
     --parquet .tmp/muex_${SHARD_NAME}.parquet \

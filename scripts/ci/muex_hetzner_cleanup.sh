@@ -28,6 +28,8 @@ for s in json.load(sys.stdin):
 " | while read -r sid sname sage; do
     echo "Deleting stale server ${sname} (id=${sid}, age=${sage})..."
     hcloud server delete "${sid}" || true
+    key_name="muex-key-${sname#muex-}"
+    hcloud ssh-key delete "${key_name}" >/dev/null 2>&1 || true
   done
   exit 0
 fi

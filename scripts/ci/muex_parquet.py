@@ -9,6 +9,10 @@ import sys
 from collections import defaultdict
 
 
+def _sql_quote(path: str) -> str:
+    return path.replace("'", "''")
+
+
 def load_muex_json(input_json: str) -> dict:
     with open(input_json, encoding="utf-8") as f:
         raw = f.read()
@@ -79,7 +83,8 @@ def to_parquet(input_json: str, output_parquet: str, output_summary: str) -> Non
     )
     if rows:
         con.executemany("INSERT INTO mutations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
-    con.execute(f"COPY mutations TO '{output_parquet}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+    os.makedirs(os.path.dirname(output_parquet) or ".", exist_ok=True)
+    con.execute(f"COPY mutations TO '{_sql_quote(output_parquet)}' (FORMAT PARQUET, COMPRESSION ZSTD)")
     con.close()
 
     write_summary_tsv(by_file, output_summary)
@@ -114,9 +119,10 @@ def merge_parquets(inputs: list[str], output_parquet: str, output_summary: str, 
         raise SystemExit("No input parquet files provided")
 
     con = duckdb.connect(":memory:")
-    quoted = ", ".join(f"'{p}'" for p in inputs)
+    quoted = ", ".join(f"'{_sql_quote(p)}'" for p in inputs)
     con.execute(f"CREATE TABLE merged AS SELECT * FROM read_parquet([{quoted}])")
-    con.execute(f"COPY merged TO '{output_parquet}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+    os.makedirs(os.path.dirname(output_parquet) or ".", exist_ok=True)
+    con.execute(f"COPY merged TO '{_sql_quote(output_parquet)}' (FORMAT PARQUET, COMPRESSION ZSTD)")
 
     rows = con.execute(
         """
