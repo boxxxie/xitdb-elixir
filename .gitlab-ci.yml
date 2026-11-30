@@ -8,6 +8,7 @@ stages:
   - cleanup
 
 variables:
+  GIT_SUBMODULE_STRATEGY: "normal"
   MUEX_FAIL_AT: "75"
   MUEX_SERVER_TYPE: "cx43"
   MUEX_SNAPSHOT: "462520062"

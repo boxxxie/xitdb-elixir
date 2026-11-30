@@ -9,6 +9,13 @@ if [ -z "${HCLOUD_TOKEN:-}" ]; then
   exit 0
 fi
 
+export PATH="${PWD}/.tmp/bin:${HOME}/.local/bin:/usr/local/bin:${PATH}"
+if ! command -v hcloud >/dev/null 2>&1; then
+  mkdir -p .tmp/bin
+  curl -fsSL "https://github.com/hetznercloud/cli/releases/latest/download/hcloud-linux-amd64.tar.gz" \
+    | tar -xz -C .tmp/bin hcloud
+fi
+
 if [ "${1:-}" = "--sweep-stale" ]; then
   MAX_AGE_SEC="${2:-7200}"
   NOW_EPOCH="$(date -u +%s)"

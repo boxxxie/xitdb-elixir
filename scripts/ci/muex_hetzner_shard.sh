@@ -36,7 +36,13 @@ DEADLINE_MIN="${MUEX_DEADLINE_MIN:-90}"
 CONCURRENCY="${MUEX_CONCURRENCY:-16}"
 TIMEOUT_MS="${MUEX_TIMEOUT_MS:-20000}"
 
-mkdir -p .tmp
+mkdir -p .tmp/bin
+export PATH="${PWD}/.tmp/bin:${HOME}/.local/bin:/usr/local/bin:${PATH}"
+if ! command -v hcloud >/dev/null 2>&1; then
+  echo "Installing hcloud CLI into .tmp/bin/hcloud..."
+  curl -fsSL "https://github.com/hetznercloud/cli/releases/latest/download/hcloud-linux-amd64.tar.gz" \
+    | tar -xz -C .tmp/bin hcloud
+fi
 KEY_FILE=".tmp/${KEY_NAME}"
 rm -f "${KEY_FILE}" "${KEY_FILE}.pub"
 ssh-keygen -t ed25519 -N "" -f "${KEY_FILE}" -q
