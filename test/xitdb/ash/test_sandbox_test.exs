@@ -183,7 +183,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                      {:ok, {db2, Xitdb.moment_count(db2) - 1}, :mutated}
                    end)
 
-                 Process.sleep(80)
+                 Process.sleep(350)
                  :stale_commit
                end)
 
@@ -256,7 +256,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         File.rm_rf!(tmp_dir)
       end)
 
-      {:ok, pid1} = Store.start_link(name: store_name, path: db_path, lease_timeout: 40)
+      {:ok, pid1} = Store.start_link(name: store_name, path: db_path, lease_timeout: 250)
 
       assert {:ok, {:ok, :committed}} =
                Store.transact(store_name, fn ->
@@ -308,7 +308,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                      {:ok, {db2, Xitdb.moment_count(db2) - 1}, :staged}
                    end)
 
-                 Process.sleep(80)
+                 Process.sleep(350)
                  :stale
                end)
 
