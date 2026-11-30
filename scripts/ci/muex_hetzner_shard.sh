@@ -43,6 +43,41 @@ if ! command -v hcloud >/dev/null 2>&1; then
   curl -fsSL "https://github.com/hetznercloud/cli/releases/latest/download/hcloud-linux-amd64.tar.gz" \
     | tar -xz -C .tmp/bin hcloud
 fi
+
+# Initialize public GitHub submodules over HTTPS (CI runners may not have GitHub SSH keys)
+if [ -f .gitmodules ]; then
+  git -c url."https://github.com/".insteadOf="git@github.com:" submodule update --init --recursive
+fi
+
+USER_DATA_ARGS=()
+if [ -n "${BESZEL_TOKEN:-}" ] && [ -n "${BESZEL_HUB_URL:-}" ]; then
+  CLOUD_INIT_FILE=".tmp/beszel-cloud-init-${CI_JOB_ID}.yaml"
+  cat > "${CLOUD_INIT_FILE}" <<EOF
+#cloud-config
+runcmd:
+  - |
+    set -euo pipefail
+    rm -f /etc/machine-id
+    systemd-machine-id-setup
+    rm -rf /var/lib/beszel-agent/*
+    if ! command -v beszel-agent >/dev/null 2>&1; then
+      curl -sL https://get.beszel.dev -o /tmp/install-agent.sh
+      chmod +x /tmp/install-agent.sh
+      /tmp/install-agent.sh -p 45876 -t "${BESZEL_TOKEN}" -url "${BESZEL_HUB_URL}" || true
+      rm -f /tmp/install-agent.sh
+    fi
+    mkdir -p /etc/systemd/system/beszel-agent.service.d
+    cat > /etc/systemd/system/beszel-agent.service.d/ephemeral.conf <<'INNER'
+    [Service]
+    Environment="HUB_URL=${BESZEL_HUB_URL}"
+    Environment="TOKEN=${BESZEL_TOKEN}"
+    INNER
+    systemctl daemon-reload
+    systemctl enable --now beszel-agent || systemctl restart beszel-agent || true
+EOF
+  USER_DATA_ARGS=(--user-data-from-file "${CLOUD_INIT_FILE}")
+fi
+
 KEY_FILE=".tmp/${KEY_NAME}"
 rm -f "${KEY_FILE}" "${KEY_FILE}.pub"
 ssh-keygen -t ed25519 -N "" -f "${KEY_FILE}" -q
@@ -56,7 +91,8 @@ for loc in ${LOCATIONS}; do
     --type "${SERVER_TYPE}" \
     --location "${loc}" \
     --image "${SNAPSHOT_REF}" \
-    --ssh-key "${KEY_NAME}" >/dev/null 2>&1; then
+    --ssh-key "${KEY_NAME}" \
+    "${USER_DATA_ARGS[@]}" >/dev/null 2>&1; then
     CREATED=1
     echo "Created ${SERVER_NAME} (${SERVER_TYPE}) in ${loc}"
     break
