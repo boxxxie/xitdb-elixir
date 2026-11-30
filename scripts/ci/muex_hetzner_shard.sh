@@ -87,18 +87,18 @@ hcloud ssh-key create --name "${KEY_NAME}" --public-key-from-file "${KEY_FILE}.p
 CREATED=0
 for stype in ${SERVER_TYPES}; do
   for loc in ${LOCATIONS}; do
-    if hcloud server create \
+    if err="$(hcloud server create \
       --name "${SERVER_NAME}" \
       --type "${stype}" \
       --location "${loc}" \
       --image "${SNAPSHOT_REF}" \
       --ssh-key "${KEY_NAME}" \
-      "${USER_DATA_ARGS[@]}" >/dev/null 2>&1; then
+      "${USER_DATA_ARGS[@]}" 2>&1 >/dev/null)"; then
       CREATED=1
       echo "Created ${SERVER_NAME} (${stype}) in ${loc}"
       break 2
     fi
-    echo "Location ${loc} unavailable for ${stype}, trying next..."
+    echo "Location ${loc} failed for ${stype}: ${err}"
   done
 done
 
