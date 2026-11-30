@@ -9,7 +9,22 @@ set -euo pipefail
 : "${HCLOUD_TOKEN:?HCLOUD_TOKEN must be set in GitLab CI variables}"
 : "${CI_JOB_ID:?CI_JOB_ID must be set}"
 : "${SHARD_NAME:?SHARD_NAME must be set}"
-: "${SHARD_FILES:?SHARD_FILES must be set}"
+
+if [ -z "${SHARD_FILES:-}" ]; then
+  case "${SHARD_NAME}" in
+    mutator)      SHARD_FILES="lib/xitdb/ash/mutator.ex" ;;
+    query)        SHARD_FILES="lib/xitdb/ash/query.ex" ;;
+    cursor)       SHARD_FILES="lib/xitdb/cursor.ex" ;;
+    search)       SHARD_FILES="lib/xitdb/ash/search.ex" ;;
+    indexer)      SHARD_FILES="lib/xitdb/ash/indexer.ex" ;;
+    core_and_ash) SHARD_FILES="lib/xitdb.ex,lib/xitdb/ash/data_layer.ex,lib/xitdb/ash/codec.ex,lib/xitdb/ash/store.ex,lib/xitdb/ash/test_sandbox.ex" ;;
+    remaining)    SHARD_FILES="lib/xitdb/ash/store/snapshot.ex,lib/xitdb/ash/store/lease_queue.ex,lib/xitdb/cache_owner.ex,lib/xitdb/pull.ex,lib/xitdb/selector.ex,lib/xitdb/dsl.ex,lib/xitdb/dsl/path_compiler.ex,lib/xitdb/tx_compiler.ex,lib/xitdb/columnar.ex,lib/xitdb/columnar/page.ex,lib/xitdb/compression.ex,lib/xitdb/ash/types/ranged_unit.ex" ;;
+    *)
+      echo "ERROR: Unknown SHARD_NAME '${SHARD_NAME}' and SHARD_FILES is not set" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 SERVER_NAME="muex-${CI_JOB_ID}"
 KEY_NAME="muex-key-${CI_JOB_ID}"

@@ -85,20 +85,14 @@ muex:shard:
       allow_failure: true
   parallel:
     matrix:
-      - SHARD_NAME: "mutator"
-        SHARD_FILES: "lib/xitdb/ash/mutator.ex"
-      - SHARD_NAME: "query"
-        SHARD_FILES: "lib/xitdb/ash/query.ex"
-      - SHARD_NAME: "cursor"
-        SHARD_FILES: "lib/xitdb/cursor.ex"
-      - SHARD_NAME: "search"
-        SHARD_FILES: "lib/xitdb/ash/search.ex"
-      - SHARD_NAME: "indexer"
-        SHARD_FILES: "lib/xitdb/ash/indexer.ex"
-      - SHARD_NAME: "core_and_ash"
-        SHARD_FILES: "lib/xitdb.ex,lib/xitdb/ash/data_layer.ex,lib/xitdb/ash/codec.ex,lib/xitdb/ash/store.ex,lib/xitdb/ash/test_sandbox.ex"
-      - SHARD_NAME: "remaining"
-        SHARD_FILES: "lib/xitdb/ash/store/snapshot.ex,lib/xitdb/ash/store/lease_queue.ex,lib/xitdb/cache_owner.ex,lib/xitdb/pull.ex,lib/xitdb/selector.ex,lib/xitdb/dsl.ex,lib/xitdb/dsl/path_compiler.ex,lib/xitdb/tx_compiler.ex,lib/xitdb/columnar.ex,lib/xitdb/columnar/page.ex,lib/xitdb/compression.ex,lib/xitdb/ash/types/ranged_unit.ex"
+      - SHARD_NAME:
+          - "mutator"
+          - "query"
+          - "cursor"
+          - "search"
+          - "indexer"
+          - "core_and_ash"
+          - "remaining"
   script:
     - bash scripts/ci/muex_hetzner_shard.sh
   after_script:
