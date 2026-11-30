@@ -50,13 +50,16 @@ if [ -f .gitmodules ]; then
 fi
 
 USER_DATA_ARGS=()
+CLOUD_INIT_FILE=""
 if [ -n "${BESZEL_TOKEN:-}" ] && [ -n "${BESZEL_HUB_URL:-}" ]; then
   CLOUD_INIT_FILE=".tmp/beszel-cloud-init-${CI_JOB_ID}.yaml"
-  cat > "${CLOUD_INIT_FILE}" <<EOF
+  (
+    umask 077
+    cat > "${CLOUD_INIT_FILE}" <<EOF
 #cloud-config
 runcmd:
   - |
-    set -euo pipefail
+    set -eu
     rm -f /etc/machine-id
     systemd-machine-id-setup
     rm -rf /var/lib/beszel-agent/*
@@ -73,8 +76,10 @@ runcmd:
     Environment="TOKEN=${BESZEL_TOKEN}"
     INNER
     systemctl daemon-reload
-    systemctl enable --now beszel-agent || systemctl restart beszel-agent || true
+    systemctl enable beszel-agent || true
+    systemctl restart beszel-agent || true
 EOF
+  )
   USER_DATA_ARGS=(--user-data-from-file "${CLOUD_INIT_FILE}")
 fi
 
@@ -101,6 +106,10 @@ for stype in ${SERVER_TYPES}; do
     echo "Location ${loc} failed for ${stype}: ${err}"
   done
 done
+
+if [ -n "${CLOUD_INIT_FILE}" ]; then
+  rm -f "${CLOUD_INIT_FILE}"
+fi
 
 if [ "${CREATED}" -ne 1 ]; then
   echo "ERROR: Failed to create ${SERVER_NAME} (${SERVER_TYPES}) in any of: ${LOCATIONS}" >&2
@@ -158,7 +167,8 @@ ssh ${SSH_OPTS} "root@${SERVER_IP}" "
     --concurrency ${CONCURRENCY} \
     --timeout ${TIMEOUT_MS} \
     --deadline-minutes ${DEADLINE_MIN} \
-    --format json > .tmp/muex_${SHARD_NAME}.json || true
+    --format json \
+    --output .tmp/muex_${SHARD_NAME}.json || true
   if [ ! -s .tmp/muex_${SHARD_NAME}.json ]; then
     echo 'ERROR: mix muex produced no JSON output for shard ${SHARD_NAME}' >&2
     exit 1

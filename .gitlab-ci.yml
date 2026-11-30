@@ -24,12 +24,12 @@ muex:smoke:
     MUEX_TIMEOUT_MS: "5000"
     MUEX_CONCURRENCY: "8"
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUEX_CLEANUP == "1"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
       when: never
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       when: manual
       allow_failure: true
-    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH'
       when: manual
       allow_failure: true
   script:
@@ -49,12 +49,14 @@ muex:smoke-merge:
     - job: muex:smoke
       artifacts: true
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUEX_CLEANUP == "1"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
       when: never
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       when: manual
-    - if: '$CI_COMMIT_BRANCH'
+      allow_failure: true
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH'
       when: manual
+      allow_failure: true
   script:
     - |
       mkdir -p .tmp/bin
@@ -91,7 +93,7 @@ muex:shard:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       when: manual
       allow_failure: true
-    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH'
       when: manual
       allow_failure: true
   parallel:
@@ -126,8 +128,10 @@ muex:merge:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUEX_RUN == "1"'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       when: manual
-    - if: '$CI_COMMIT_BRANCH'
+      allow_failure: true
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH'
       when: manual
+      allow_failure: true
   script:
     - |
       mkdir -p .tmp/bin
@@ -145,7 +149,8 @@ muex:merge:
       rc=$?
       set -e
       [ -f .tmp/summary_by_file.tsv ] && cat .tmp/summary_by_file.tsv
-      rm -f .tmp/muex_*.parquet .tmp/summary_*.tsv || true
+      rm -f .tmp/muex_*.parquet || true
+      find .tmp -maxdepth 1 -name 'summary_*.tsv' ! -name 'summary_by_file.tsv' -delete || true
       exit "${rc}"
   artifacts:
     when: always

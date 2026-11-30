@@ -30,19 +30,20 @@ def load_muex_json(input_json: str) -> dict:
     with open(input_json, encoding="utf-8") as f:
         raw = f.read()
 
-    start = raw.find("{")
-    if start == -1:
-        raise SystemExit(f"No JSON object found in {input_json}")
-
-    try:
-        data, _ = json.JSONDecoder().raw_decode(raw, start)
-    except json.JSONDecodeError as exc:
-        raise SystemExit(f"Invalid JSON in {input_json}: {exc}") from exc
-
-    if not isinstance(data, dict):
-        raise SystemExit(f"Expected top-level JSON object in {input_json}")
-
-    return data
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        start = raw.find("{", pos)
+        if start == -1:
+            raise SystemExit(f"No valid Muex JSON report found in {input_json}")
+        try:
+            data, end = decoder.raw_decode(raw, start)
+        except json.JSONDecodeError:
+            pos = start + 1
+            continue
+        if isinstance(data, dict) and isinstance(data.get("mutations"), list):
+            return data
+        pos = end
 
 
 def to_parquet(input_json: str, output_parquet: str, output_summary: str) -> None:
@@ -160,7 +161,7 @@ def write_summary_tsv(by_file: dict, path: str) -> None:
             nc = c.get("no_coverage", 0)
             tot = k + s + t + inv + eq + nc
             denom = k + s + t
-            score = round((k / denom) * 100, 2) if denom else 100.0
+            score = round((k / denom) * 100, 2) if denom else 0.0
             w.writerow([file_path, tot, k, s, t, inv, eq, nc, score])
 
 
@@ -218,8 +219,8 @@ def merge_parquets(inputs: list[str], output_parquet: str, output_summary: str, 
     inv = totals.get("invalid", 0)
     eq = totals.get("equivalent", 0)
     denom = k + s + t
-    score_low = (k / denom) * 100 if denom else 100.0
-    score_high = ((k + t) / denom) * 100 if denom else 100.0
+    score_low = (k / denom) * 100 if denom else 0.0
+    score_high = ((k + t) / denom) * 100 if denom else 0.0
 
     print(
         f"Merged {len(inputs)} shards -> {output_parquet} | "

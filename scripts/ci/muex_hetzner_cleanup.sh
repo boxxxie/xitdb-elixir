@@ -44,8 +44,12 @@ fi
 if [ -n "${CI_JOB_ID:-}" ]; then
   SERVER_NAME="muex-${CI_JOB_ID}"
   KEY_NAME="muex-key-${CI_JOB_ID}"
-  hcloud server delete "${SERVER_NAME}" >/dev/null 2>&1 || true
-  hcloud ssh-key delete "${KEY_NAME}" >/dev/null 2>&1 || true
-  rm -f ".tmp/${KEY_NAME}" ".tmp/${KEY_NAME}.pub" || true
+  if hcloud server describe "${SERVER_NAME}" >/dev/null 2>&1; then
+    hcloud server delete "${SERVER_NAME}" || echo "WARNING: failed to delete server ${SERVER_NAME}" >&2
+  fi
+  if hcloud ssh-key describe "${KEY_NAME}" >/dev/null 2>&1; then
+    hcloud ssh-key delete "${KEY_NAME}" || echo "WARNING: failed to delete ssh-key ${KEY_NAME}" >&2
+  fi
+  rm -f ".tmp/${KEY_NAME}" ".tmp/${KEY_NAME}.pub" ".tmp/beszel-cloud-init-${CI_JOB_ID}.yaml" || true
   echo "Cleaned up ${SERVER_NAME} and ${KEY_NAME}."
 fi
