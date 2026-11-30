@@ -1,0 +1,85 @@
+stages:
+  - muex
+  - merge
+  - cleanup
+
+variables:
+  MUEX_FAIL_AT: "75"
+  MUEX_SERVER_TYPE: "cpx62"
+  MUEX_SNAPSHOT: "xitdb-muex-base"
+
+muex:shard:
+  stage: muex
+  timeout: 2h
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUEX_CLEANUP == "1"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUEX_RUN == "1"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+      allow_failure: true
+    - if: '$CI_COMMIT_BRANCH'
+      when: manual
+      allow_failure: true
+  parallel:
+    matrix:
+      - SHARD_NAME: "mutator"
+        SHARD_FILES: "lib/xitdb/ash/mutator.ex"
+      - SHARD_NAME: "query"
+        SHARD_FILES: "lib/xitdb/ash/query.ex"
+      - SHARD_NAME: "cursor"
+        SHARD_FILES: "lib/xitdb/cursor.ex"
+      - SHARD_NAME: "search"
+        SHARD_FILES: "lib/xitdb/ash/search.ex"
+      - SHARD_NAME: "indexer"
+        SHARD_FILES: "lib/xitdb/ash/indexer.ex"
+      - SHARD_NAME: "core_and_ash"
+        SHARD_FILES: "lib/xitdb.ex,lib/xitdb/ash/data_layer.ex,lib/xitdb/ash/codec.ex,lib/xitdb/ash/store.ex,lib/xitdb/ash/test_sandbox.ex"
+      - SHARD_NAME: "remaining"
+        SHARD_FILES: "lib/xitdb/ash/store/snapshot.ex,lib/xitdb/ash/store/lease_queue.ex,lib/xitdb/cache_owner.ex,lib/xitdb/pull.ex,lib/xitdb/selector.ex,lib/xitdb/dsl.ex,lib/xitdb/dsl/path_compiler.ex,lib/xitdb/tx_compiler.ex,lib/xitdb/columnar.ex,lib/xitdb/columnar/page.ex,lib/xitdb/compression.ex,lib/xitdb/ash/types/ranged_unit.ex"
+  script:
+    - bash scripts/ci/muex_hetzner_shard.sh
+  after_script:
+    - bash scripts/ci/muex_hetzner_cleanup.sh
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - .tmp/muex_*.parquet
+      - .tmp/summary_*.tsv
+
+muex:merge:
+  stage: merge
+  needs:
+    - job: muex:shard
+      artifacts: true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUEX_CLEANUP == "1"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUEX_RUN == "1"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+    - if: '$CI_COMMIT_BRANCH'
+      when: manual
+  script:
+    - |
+      python3 scripts/ci/muex_parquet.py merge \
+        --inputs .tmp/muex_*.parquet \
+        --parquet .tmp/muex-report.parquet \
+        --summary .tmp/summary_by_file.tsv \
+        --fail-at "${MUEX_FAIL_AT}"
+      rm -f .tmp/muex_*.parquet .tmp/summary_*.tsv || true
+      cat .tmp/summary_by_file.tsv
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .tmp/muex-report.parquet
+      - .tmp/summary_by_file.tsv
+
+muex:cleanup-stale:
+  stage: cleanup
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUEX_CLEANUP == "1"'
+  script:
+    - bash scripts/ci/muex_hetzner_cleanup.sh --sweep-stale 7200

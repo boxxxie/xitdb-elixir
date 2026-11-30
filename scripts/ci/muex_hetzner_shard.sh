@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Runs one sharded `mix muex` job on an ephemeral Hetzner cpx62 VM baked from
+# snapshot `xitdb-muex-base`, converts the JSON report to ZSTD Parquet, deletes
+# the raw JSON, and copies only the Parquet + TSV summary back to the CI job.
+
+: "${HCLOUD_TOKEN:?HCLOUD_TOKEN must be set in GitLab CI variables}"
+: "${CI_JOB_ID:?CI_JOB_ID must be set}"
+: "${SHARD_NAME:?SHARD_NAME must be set}"
+: "${SHARD_FILES:?SHARD_FILES must be set}"
+
+SERVER_NAME="muex-${CI_JOB_ID}"
+KEY_NAME="muex-key-${CI_JOB_ID}"
+SNAPSHOT_REF="${MUEX_SNAPSHOT:-xitdb-muex-base}"
+SERVER_TYPE="${MUEX_SERVER_TYPE:-cpx62}"
+LOCATIONS="${MUEX_LOCATIONS:-fsn1 nbg1 hel1}"
+DEADLINE_MIN="${MUEX_DEADLINE_MIN:-90}"
+CONCURRENCY="${MUEX_CONCURRENCY:-16}"
+TIMEOUT_MS="${MUEX_TIMEOUT_MS:-20000}"
+
+mkdir -p .tmp
+KEY_FILE=".tmp/${KEY_NAME}"
+rm -f "${KEY_FILE}" "${KEY_FILE}.pub"
+ssh-keygen -t ed25519 -N "" -f "${KEY_FILE}" -q
+
+hcloud ssh-key create --name "${KEY_NAME}" --public-key-from-file "${KEY_FILE}.pub" >/dev/null
+
+CREATED=0
+for loc in ${LOCATIONS}; do
+  if hcloud server create \
+    --name "${SERVER_NAME}" \
+    --type "${SERVER_TYPE}" \
+    --location "${loc}" \
+    --image "${SNAPSHOT_REF}" \
+    --ssh-key "${KEY_NAME}" >/dev/null 2>&1; then
+    CREATED=1
+    echo "Created ${SERVER_NAME} (${SERVER_TYPE}) in ${loc}"
+    break
+  fi
+  echo "Location ${loc} unavailable for ${SERVER_TYPE}, trying next..."
+done
+
+if [ "${CREATED}" -ne 1 ]; then
+  echo "ERROR: Failed to create ${SERVER_NAME} (${SERVER_TYPE}) in any of: ${LOCATIONS}" >&2
+  exit 1
+fi
+
+SERVER_IP="$(hcloud server ip "${SERVER_NAME}")"
+SSH_OPTS="-i ${KEY_FILE} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5"
+
+echo "Waiting for SSH on ${SERVER_IP}..."
+for _ in $(seq 1 30); do
+  if ssh ${SSH_OPTS} "root@${SERVER_IP}" true 2>/dev/null; then
+    break
+  fi
+  sleep 2
+done
+
+# Dead-man's switch: auto-poweroff VM after 115 minutes even if CI runner dies.
+ssh ${SSH_OPTS} "root@${SERVER_IP}" \
+  "systemd-run --on-active=115m --unit=muex-ttl systemctl poweroff >/dev/null 2>&1 || true; mkdir -p /root/xitdb/.tmp"
+
+echo "Syncing repository to ${SERVER_NAME}..."
+rsync -az --delete \
+  --exclude '.git' \
+  --exclude '_build' \
+  --exclude 'deps' \
+  --exclude 'cover' \
+  --exclude '.tmp' \
+  --exclude 'priv/xitdb_nif.*' \
+  -e "ssh ${SSH_OPTS}" \
+  ./ "root@${SERVER_IP}:/root/xitdb/"
+
+echo "Running Muex shard '${SHARD_NAME}' (${SHARD_FILES})..."
+ssh ${SSH_OPTS} "root@${SERVER_IP}" "
+  set -euo pipefail
+  cd /root/xitdb
+  export PATH=/opt/elixir/bin:/opt/otp/bin:/opt/odin:\$PATH
+  export MIX_ENV=test
+  mix deps.get --only test >/dev/null
+  mix compile --warnings-as-errors
+  mix muex \
+    --files '${SHARD_FILES}' \
+    --test-paths 'test/**/*_test.exs,test/**/*_spec.exs' \
+    --mirror native,credo \
+    --coverage-guided \
+    --preset ash \
+    --no-filter \
+    --concurrency ${CONCURRENCY} \
+    --timeout ${TIMEOUT_MS} \
+    --deadline-minutes ${DEADLINE_MIN} \
+    --fail-at 0 \
+    --format json \
+    --output .tmp/muex_${SHARD_NAME}.json || true
+  python3 scripts/ci/muex_parquet.py to-parquet \
+    --input .tmp/muex_${SHARD_NAME}.json \
+    --parquet .tmp/muex_${SHARD_NAME}.parquet \
+    --summary .tmp/summary_${SHARD_NAME}.tsv
+  rm -f .tmp/muex_${SHARD_NAME}.json
+"
+
+scp ${SSH_OPTS} \
+  "root@${SERVER_IP}:/root/xitdb/.tmp/muex_${SHARD_NAME}.parquet" \
+  "root@${SERVER_IP}:/root/xitdb/.tmp/summary_${SHARD_NAME}.tsv" \
+  .tmp/
+
+ls -lh ".tmp/muex_${SHARD_NAME}.parquet" ".tmp/summary_${SHARD_NAME}.tsv"
