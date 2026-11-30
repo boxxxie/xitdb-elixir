@@ -46,7 +46,7 @@ fi
 
 # Initialize public GitHub submodules over HTTPS (CI runners may not have GitHub SSH keys)
 if [ -f .gitmodules ]; then
-  git -c url."https://github.com/".insteadOf="git@github.com:" submodule update --init --recursive
+  git -c url."https://github.com/".insteadOf="git@github.com:" submodule update --init
 fi
 
 USER_DATA_ARGS=()
@@ -161,6 +161,7 @@ ssh ${SSH_OPTS} "root@${SERVER_IP}" "
     echo 'ERROR: mix muex produced no JSON output for shard ${SHARD_NAME}' >&2
     exit 1
   fi
+  python3 -c 'import duckdb' 2>/dev/null || python3 -m pip install --quiet --break-system-packages duckdb
   python3 scripts/ci/muex_parquet.py to-parquet \
     --input .tmp/muex_${SHARD_NAME}.json \
     --parquet .tmp/muex_${SHARD_NAME}.parquet \

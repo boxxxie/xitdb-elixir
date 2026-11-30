@@ -57,6 +57,7 @@ muex:smoke-merge:
       when: manual
   script:
     - |
+      python3 -c 'import duckdb' 2>/dev/null || python3 -m pip install --quiet --user --break-system-packages duckdb
       set +e
       python3 scripts/ci/muex_parquet.py merge \
         --inputs .tmp/muex_*.parquet \
@@ -124,6 +125,7 @@ muex:merge:
       when: manual
   script:
     - |
+      python3 -c 'import duckdb' 2>/dev/null || python3 -m pip install --quiet --user --break-system-packages duckdb
       set +e
       python3 scripts/ci/muex_parquet.py merge \
         --inputs .tmp/muex_*.parquet \
