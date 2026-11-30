@@ -3369,13 +3369,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
       query_with_ctx =
         base_query
-        |> then(fn q ->
-          if map_size(clean_source_ctx) > 0 do
-            Ash.Query.set_context(q, clean_source_ctx)
-          else
-            q
-          end
-        end)
+        |> Ash.Query.set_context(clean_source_ctx)
         |> Ash.Query.set_context(%{private: private_ctx})
 
       Enum.reduce(load_paths, query_with_ctx, &Ash.Query.load(&2, &1))
@@ -3613,12 +3607,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     end
 
     defp runtime_calc_ref(%Calculation{} = ref_calc) do
-      if Code.ensure_loaded?(Ash.Filter.Runtime) and
-           function_exported?(Ash.Filter.Runtime, :runtime_calculation_name, 1) do
-        %{ref_calc | name: Ash.Filter.Runtime.runtime_calculation_name(ref_calc), load: nil}
-      else
-        ref_calc
-      end
+      %{ref_calc | name: Ash.Filter.Runtime.runtime_calculation_name(ref_calc), load: nil}
     end
 
     defp path_to_load([%struct{name: name}])
