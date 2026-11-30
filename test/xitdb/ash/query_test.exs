@@ -157,6 +157,11 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         end
 
         has_many(:alerts, ExternalAlert, destination_attribute: :org_id)
+
+        has_many :all_alerts, ExternalAlert do
+          no_attributes?(true)
+          public?(true)
+        end
       end
 
       aggregates do
@@ -1790,6 +1795,301 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           |> Ash.read!(domain: PrepDomain)
 
         assert Enum.map(rows, & &1.org_label) == ["Lead:Northleaf", "Solo:none"]
+      end
+
+      @tag timeout: 5_000
+      test "hardens tighter index range bounds, reversed literal comparisons, contradictions, select masking, and nested as_of" do
+        org = seed!(PrimaryStore, Org, id: 901, name: "BoundOrg", slug: "bound-org", tier: :gold)
+
+        for {{name, score}, idx} <-
+              Enum.with_index(
+                [{"m10", 10}, {"m20", 20}, {"m30", 30}, {"m40", 40}, {"m50", 50}],
+                1
+              ) do
+          seed!(PrimaryStore, Member,
+            id: 900 + idx,
+            name: name,
+            score: score,
+            org_id: org.id
+          )
+        end
+
+        # Tighter lower & upper bounds (kills tighter_min / tighter_max / key1 > key2)
+        assert ["m30", "m40"] ==
+                 Member
+                 |> Ash.Query.filter(score > 10 and score > 25 and score < 100 and score < 45)
+                 |> Ash.Query.sort(score: :asc)
+                 |> Ash.read!(domain: Domain)
+                 |> Enum.map(& &1.name)
+
+        # >= vs > on same bound value, <= vs < on same bound value
+        assert ["m30", "m40"] ==
+                 Member
+                 |> Ash.Query.filter(score >= 20 and score > 20 and score <= 50 and score < 50)
+                 |> Ash.Query.sort(score: :asc)
+                 |> Ash.read!(domain: Domain)
+                 |> Enum.map(& &1.name)
+
+        # Reversed literal comparisons (literal on left, attr on right)
+        assert ["m30", "m40"] ==
+                 Member
+                 |> Ash.Query.filter(20 < score and 50 > score)
+                 |> Ash.Query.sort(score: :asc)
+                 |> Ash.read!(domain: Domain)
+                 |> Enum.map(& &1.name)
+
+        # Disjoint IN contradiction and false conjunct
+        assert [] ==
+                 Member
+                 |> Ash.Query.filter(score in [10, 20] and score in [30, 40])
+                 |> Ash.read!(domain: Domain)
+
+        assert [] ==
+                 Member
+                 |> Ash.Query.filter(score > 0 and false)
+                 |> Ash.read!(domain: Domain)
+
+        # select masking (to_mask != []) hides unselected attributes as %Ash.NotLoaded{}
+        [masked] =
+          Member
+          |> Ash.Query.filter(name == "m30")
+          |> Ash.Query.select([:name])
+          |> Ash.read!(domain: Domain)
+
+        assert masked.name == "m30"
+        assert match?(%Ash.NotLoaded{}, masked.score)
+
+        # Nested Store.with_as_of reuses handle (Process.get({:xitdb_as_of_db, store}) == handle)
+        m_now = Xitdb.Ash.Store.root(PrimaryStore).moment
+
+        Xitdb.Ash.Store.with_as_of(PrimaryStore, m_now, fn ->
+          Xitdb.Ash.Store.with_as_of(PrimaryStore, m_now, fn ->
+            assert length(Ash.read!(Member, domain: Domain)) == 5
+          end)
+        end)
+      end
+
+      @tag timeout: 5_000
+      test "hardens unrelated exists with parent(), step join_filter without parent(), and composite/leading index hops" do
+        org1 = seed!(PrimaryStore, Org, id: 911, name: "RelOrg1", slug: "rel-org-1", tier: :gold)
+
+        org2 =
+          seed!(PrimaryStore, Org, id: 912, name: "RelOrg2", slug: "rel-org-2", tier: :silver)
+
+        seed!(PrimaryStore, Member, id: 911, name: "R1", score: 80, role: :lead, org_id: org1.id)
+
+        seed!(PrimaryStore, Member,
+          id: 912,
+          name: "R2",
+          score: 20,
+          role: :analyst,
+          org_id: org2.id
+        )
+
+        # Unrelated exists(ExternalAlert, org_id == parent(org_id)) -> exercises L1635
+        seed!(SecondaryStore, ExternalAlert, id: 9901, org_id: org1.id, severity: "high")
+
+        assert ["R1"] ==
+                 Member
+                 |> Ash.Query.filter(exists(ExternalAlert, org_id == parent(org_id)))
+                 |> Ash.read!(domain: Domain)
+                 |> Enum.map(& &1.name)
+
+        # Filtered relationship load without parent() -> exercises apply_step_join_filter (L2733, L2741)
+        loaded =
+          [org1, org2]
+          |> Ash.load!([members: Ash.Query.filter(Member, score >= 50)], domain: Domain)
+
+        assert Enum.map(Enum.at(loaded, 0).members, & &1.name) == ["R1"]
+        assert Enum.at(loaded, 1).members == []
+
+        # Filter on expression calc (:tier_score) and module calc (:bonus) (kills L1417, L3226, L1350)
+        assert ["R1"] ==
+                 Member
+                 |> Ash.Query.filter(tier_score >= 100)
+                 |> Ash.read!(domain: Domain)
+                 |> Enum.map(& &1.name)
+
+        assert ["R1"] ==
+                 Member
+                 |> Ash.Query.filter(bonus > 50)
+                 |> Ash.read!(domain: Domain)
+                 |> Enum.map(& &1.name)
+
+        # No select (to_mask == []) keeps all attributes loaded (kills L3777)
+        [full_m] =
+          Member
+          |> Ash.Query.filter(name == "R1")
+          |> Ash.read!(domain: Domain)
+
+        assert full_m.score == 80
+
+        # no_attributes? relationship load (exercises L2567)
+        loaded_alerts = Ash.load!(org1, :all_alerts, domain: Domain)
+        assert Enum.map(loaded_alerts.all_alerts, & &1.severity) == [:high]
+      end
+
+      defmodule AggTypesDomain do
+        use Ash.Domain, validate_config_inclusion?: false
+
+        resources do
+          allow_unregistered?(true)
+        end
+      end
+
+      defmodule AggTypeItem do
+        use Ash.Resource,
+          domain: AggTypesDomain,
+          data_layer: Xitdb.Ash.DataLayer
+
+        xitdb do
+          store(PrimaryStore)
+          collection(:q_agg_type_items)
+        end
+
+        attributes do
+          integer_primary_key(:id, writable?: true)
+          attribute(:dec_val, :decimal, public?: true)
+          attribute(:date_val, :date, public?: true)
+          attribute(:time_val, :time, public?: true)
+          attribute(:ndt_val, :naive_datetime, public?: true)
+          attribute(:dt_val, :utc_datetime, public?: true)
+          attribute(:ci_val, :ci_string, public?: true)
+          attribute(:int_val, :integer, public?: true)
+        end
+
+        actions do
+          defaults([:read, :destroy])
+
+          create :create do
+            primary?(true)
+            accept([:id, :dec_val, :date_val, :time_val, :ndt_val, :dt_val, :ci_val, :int_val])
+          end
+        end
+      end
+
+      test "min/max aggregates compare Decimal, Date, Time, NaiveDateTime, DateTime, CiString, and equal values" do
+        Ash.create!(
+          AggTypeItem,
+          %{
+            id: 1,
+            dec_val: Decimal.new("10.5"),
+            date_val: ~D[2025-05-01],
+            time_val: ~T[12:00:00],
+            ndt_val: ~N[2025-05-01 12:00:00],
+            dt_val: ~U[2025-05-01 12:00:00Z],
+            ci_val: "bravo",
+            int_val: 5
+          },
+          domain: AggTypesDomain
+        )
+
+        Ash.create!(
+          AggTypeItem,
+          %{
+            id: 2,
+            dec_val: Decimal.new("2.5"),
+            date_val: ~D[2025-01-01],
+            time_val: ~T[08:00:00],
+            ndt_val: ~N[2025-01-01 08:00:00],
+            dt_val: ~U[2025-01-01 08:00:00Z],
+            ci_val: "Alpha",
+            int_val: 5
+          },
+          domain: AggTypesDomain
+        )
+
+        Ash.create!(
+          AggTypeItem,
+          %{
+            id: 3,
+            dec_val: Decimal.new("20.0"),
+            date_val: ~D[2025-12-31],
+            time_val: ~T[23:59:59],
+            ndt_val: ~N[2025-12-31 23:59:59],
+            dt_val: ~U[2025-12-31 23:59:59Z],
+            ci_val: "charlie",
+            int_val: 9
+          },
+          domain: AggTypesDomain
+        )
+
+        aggs =
+          AggTypeItem
+          |> Ash.aggregate!(
+            [
+              {:min_dec, :min, field: :dec_val},
+              {:max_dec, :max, field: :dec_val},
+              {:min_date, :min, field: :date_val},
+              {:max_date, :max, field: :date_val},
+              {:min_time, :min, field: :time_val},
+              {:max_time, :max, field: :time_val},
+              {:min_ndt, :min, field: :ndt_val},
+              {:max_ndt, :max, field: :ndt_val},
+              {:min_dt, :min, field: :dt_val},
+              {:max_dt, :max, field: :dt_val},
+              {:min_ci, :min, field: :ci_val},
+              {:max_ci, :max, field: :ci_val},
+              {:min_int, :min, field: :int_val},
+              {:max_int, :max, field: :int_val}
+            ],
+            domain: AggTypesDomain
+          )
+
+        assert Decimal.equal?(aggs.min_dec, Decimal.new("2.5"))
+        assert Decimal.equal?(aggs.max_dec, Decimal.new("20.0"))
+        assert aggs.min_date == ~D[2025-01-01]
+        assert aggs.max_date == ~D[2025-12-31]
+        assert aggs.min_time == ~T[08:00:00]
+        assert aggs.max_time == ~T[23:59:59]
+        assert NaiveDateTime.compare(aggs.min_ndt, ~N[2025-01-01 08:00:00]) == :eq
+        assert NaiveDateTime.compare(aggs.max_ndt, ~N[2025-12-31 23:59:59]) == :eq
+        assert DateTime.compare(aggs.min_dt, ~U[2025-01-01 08:00:00Z]) == :eq
+        assert DateTime.compare(aggs.max_dt, ~U[2025-12-31 23:59:59Z]) == :eq
+        assert Ash.CiString.value(aggs.min_ci) == "Alpha"
+        assert Ash.CiString.value(aggs.max_ci) == "charlie"
+        assert aggs.min_int == 5
+        assert aggs.max_int == 9
+      end
+
+      test "indexed range tightening and contradictory bounds return exact results (kills L951-980)" do
+        _orgs = seed_orgs!()
+
+        # Lower-bound tightening in both orders (key1 > key2 and key2 > key1) + exclusive vs inclusive
+        assert [1] ==
+                 Org
+                 |> Ash.Query.filter(score >= 90 and score >= 70)
+                 |> Ash.read!()
+                 |> Enum.map(& &1.id)
+
+        assert [1] ==
+                 Org
+                 |> Ash.Query.filter(score >= 70 and score >= 90)
+                 |> Ash.read!()
+                 |> Enum.map(& &1.id)
+
+        assert [1] ==
+                 Org
+                 |> Ash.Query.filter(score > 85 and score >= 85)
+                 |> Ash.read!()
+                 |> Enum.map(& &1.id)
+
+        assert [1] ==
+                 Org
+                 |> Ash.Query.filter(score >= 85 and score > 85)
+                 |> Ash.read!()
+                 |> Enum.map(& &1.id)
+
+        # Contradictory ranges (exclusive equality and inverted bounds)
+        assert [] ==
+                 Org
+                 |> Ash.Query.filter(score > 85 and score < 85)
+                 |> Ash.read!()
+
+        assert [] ==
+                 Org
+                 |> Ash.Query.filter(score >= 95 and score <= 80)
+                 |> Ash.read!()
       end
     end
   end
