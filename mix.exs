@@ -33,10 +33,13 @@ defmodule Xitdb.MixProject do
 
   def application do
     [
-      extra_applications: [:logger],
+      extra_applications: extra_applications(Mix.env()),
       mod: {Xitdb.Application, []}
     ]
   end
+
+  defp extra_applications(:test), do: [:logger, :tools]
+  defp extra_applications(_), do: [:logger]
 
   def cli do
     [
