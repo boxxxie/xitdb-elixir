@@ -29,7 +29,7 @@ fi
 SERVER_NAME="muex-${CI_JOB_ID}"
 KEY_NAME="muex-key-${CI_JOB_ID}"
 SNAPSHOT_REF="${MUEX_SNAPSHOT:-462520062}"
-SERVER_TYPE="${MUEX_SERVER_TYPE:-cx43}"
+SERVER_TYPES="${MUEX_SERVER_TYPES:-${MUEX_SERVER_TYPE:-cx43} cpx41 cx53 cpx51}"
 LOCATIONS="${MUEX_LOCATIONS:-fsn1 nbg1 hel1}"
 TEST_PATHS="${MUEX_TEST_PATHS:-test/**/*_test.exs,test/**/*_spec.exs}"
 DEADLINE_MIN="${MUEX_DEADLINE_MIN:-90}"
@@ -85,23 +85,25 @@ ssh-keygen -t ed25519 -N "" -f "${KEY_FILE}" -q
 hcloud ssh-key create --name "${KEY_NAME}" --public-key-from-file "${KEY_FILE}.pub" >/dev/null
 
 CREATED=0
-for loc in ${LOCATIONS}; do
-  if hcloud server create \
-    --name "${SERVER_NAME}" \
-    --type "${SERVER_TYPE}" \
-    --location "${loc}" \
-    --image "${SNAPSHOT_REF}" \
-    --ssh-key "${KEY_NAME}" \
-    "${USER_DATA_ARGS[@]}" >/dev/null 2>&1; then
-    CREATED=1
-    echo "Created ${SERVER_NAME} (${SERVER_TYPE}) in ${loc}"
-    break
-  fi
-  echo "Location ${loc} unavailable for ${SERVER_TYPE}, trying next..."
+for stype in ${SERVER_TYPES}; do
+  for loc in ${LOCATIONS}; do
+    if hcloud server create \
+      --name "${SERVER_NAME}" \
+      --type "${stype}" \
+      --location "${loc}" \
+      --image "${SNAPSHOT_REF}" \
+      --ssh-key "${KEY_NAME}" \
+      "${USER_DATA_ARGS[@]}" >/dev/null 2>&1; then
+      CREATED=1
+      echo "Created ${SERVER_NAME} (${stype}) in ${loc}"
+      break 2
+    fi
+    echo "Location ${loc} unavailable for ${stype}, trying next..."
+  done
 done
 
 if [ "${CREATED}" -ne 1 ]; then
-  echo "ERROR: Failed to create ${SERVER_NAME} (${SERVER_TYPE}) in any of: ${LOCATIONS}" >&2
+  echo "ERROR: Failed to create ${SERVER_NAME} (${SERVER_TYPES}) in any of: ${LOCATIONS}" >&2
   exit 1
 fi
 
