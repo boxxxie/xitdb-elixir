@@ -57,7 +57,14 @@ muex:smoke-merge:
       when: manual
   script:
     - |
-      python3 -c 'import duckdb' 2>/dev/null || python3 -m pip install --quiet --user --break-system-packages duckdb
+      mkdir -p .tmp/bin
+      export PATH="${PWD}/.tmp/bin:${PATH}"
+      if ! python3 -c 'import duckdb' 2>/dev/null && ! command -v duckdb >/dev/null 2>&1; then
+        curl -fsSL https://github.com/duckdb/duckdb/releases/latest/download/duckdb_cli-linux-amd64.zip -o .tmp/duckdb.zip
+        python3 -c 'import zipfile; zipfile.ZipFile(".tmp/duckdb.zip").extract("duckdb", ".tmp/bin")'
+        chmod +x .tmp/bin/duckdb
+        rm -f .tmp/duckdb.zip
+      fi
       set +e
       python3 scripts/ci/muex_parquet.py merge \
         --inputs .tmp/muex_*.parquet \
@@ -125,7 +132,14 @@ muex:merge:
       when: manual
   script:
     - |
-      python3 -c 'import duckdb' 2>/dev/null || python3 -m pip install --quiet --user --break-system-packages duckdb
+      mkdir -p .tmp/bin
+      export PATH="${PWD}/.tmp/bin:${PATH}"
+      if ! python3 -c 'import duckdb' 2>/dev/null && ! command -v duckdb >/dev/null 2>&1; then
+        curl -fsSL https://github.com/duckdb/duckdb/releases/latest/download/duckdb_cli-linux-amd64.zip -o .tmp/duckdb.zip
+        python3 -c 'import zipfile; zipfile.ZipFile(".tmp/duckdb.zip").extract("duckdb", ".tmp/bin")'
+        chmod +x .tmp/bin/duckdb
+        rm -f .tmp/duckdb.zip
+      fi
       set +e
       python3 scripts/ci/muex_parquet.py merge \
         --inputs .tmp/muex_*.parquet \

@@ -161,7 +161,12 @@ ssh ${SSH_OPTS} "root@${SERVER_IP}" "
     echo 'ERROR: mix muex produced no JSON output for shard ${SHARD_NAME}' >&2
     exit 1
   fi
-  python3 -c 'import duckdb' 2>/dev/null || python3 -m pip install --quiet --break-system-packages duckdb
+  if ! python3 -c 'import duckdb' 2>/dev/null && ! command -v duckdb >/dev/null 2>&1; then
+    curl -fsSL https://github.com/duckdb/duckdb/releases/latest/download/duckdb_cli-linux-amd64.zip -o /tmp/duckdb.zip
+    python3 -c 'import zipfile; zipfile.ZipFile("/tmp/duckdb.zip").extract("duckdb", "/usr/local/bin")'
+    chmod +x /usr/local/bin/duckdb
+    rm -f /tmp/duckdb.zip
+  fi
   python3 scripts/ci/muex_parquet.py to-parquet \
     --input .tmp/muex_${SHARD_NAME}.json \
     --parquet .tmp/muex_${SHARD_NAME}.parquet \

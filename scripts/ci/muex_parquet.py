@@ -5,12 +5,25 @@ import argparse
 import csv
 import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 
 
 def _sql_quote(path: str) -> str:
     return path.replace("'", "''")
+
+
+def _run_duckdb_cli(sql: str) -> str:
+    cli = shutil.which("duckdb")
+    if not cli:
+        raise SystemExit("Neither python 'duckdb' package nor 'duckdb' CLI is available")
+    res = subprocess.run([cli, ":memory:", "-noheader", "-list", "-c", sql], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f"duckdb CLI failed: {res.stderr.strip()}")
+    return res.stdout
 
 
 def load_muex_json(input_json: str) -> dict:
@@ -35,8 +48,8 @@ def load_muex_json(input_json: str) -> dict:
 def to_parquet(input_json: str, output_parquet: str, output_summary: str) -> None:
     try:
         import duckdb
-    except ImportError as exc:
-        raise SystemExit(f"duckdb python package is required: {exc}") from exc
+    except ImportError:
+        duckdb = None
 
     data = load_muex_json(input_json)
 
@@ -65,27 +78,69 @@ def to_parquet(input_json: str, output_parquet: str, output_summary: str) -> Non
         )
         by_file[file_path][status] += 1
 
-    con = duckdb.connect(":memory:")
-    con.execute(
-        """
-        CREATE TABLE mutations (
-            file VARCHAR,
-            line INTEGER,
-            status VARCHAR,
-            mutator VARCHAR,
-            description VARCHAR,
-            before_code VARCHAR,
-            after_code VARCHAR,
-            duration_ms INTEGER,
-            error VARCHAR
-        )
-        """
-    )
-    if rows:
-        con.executemany("INSERT INTO mutations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
     os.makedirs(os.path.dirname(output_parquet) or ".", exist_ok=True)
-    con.execute(f"COPY mutations TO '{_sql_quote(output_parquet)}' (FORMAT PARQUET, COMPRESSION ZSTD)")
-    con.close()
+    if duckdb is not None:
+        con = duckdb.connect(":memory:")
+        con.execute(
+            """
+            CREATE TABLE mutations (
+                file VARCHAR,
+                line INTEGER,
+                status VARCHAR,
+                mutator VARCHAR,
+                description VARCHAR,
+                before_code VARCHAR,
+                after_code VARCHAR,
+                duration_ms INTEGER,
+                error VARCHAR
+            )
+            """
+        )
+        if rows:
+            con.executemany("INSERT INTO mutations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        con.execute(f"COPY mutations TO '{_sql_quote(output_parquet)}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+        con.close()
+    else:
+        with tempfile.NamedTemporaryFile("w", suffix=".ndjson", delete=False, encoding="utf-8") as tf:
+            ndjson_path = tf.name
+            for r in rows:
+                tf.write(
+                    json.dumps(
+                        {
+                            "file": r[0],
+                            "line": r[1],
+                            "status": r[2],
+                            "mutator": r[3],
+                            "description": r[4],
+                            "before_code": r[5],
+                            "after_code": r[6],
+                            "duration_ms": r[7],
+                            "error": r[8],
+                        }
+                    )
+                    + "\n"
+                )
+        try:
+            if rows:
+                sql = (
+                    f"CREATE TABLE mutations AS SELECT "
+                    f"CAST(file AS VARCHAR) AS file, CAST(line AS INTEGER) AS line, "
+                    f"CAST(status AS VARCHAR) AS status, CAST(mutator AS VARCHAR) AS mutator, "
+                    f"CAST(description AS VARCHAR) AS description, CAST(before_code AS VARCHAR) AS before_code, "
+                    f"CAST(after_code AS VARCHAR) AS after_code, CAST(duration_ms AS INTEGER) AS duration_ms, "
+                    f"CAST(error AS VARCHAR) AS error "
+                    f"FROM read_json_auto('{_sql_quote(ndjson_path)}'); "
+                    f"COPY mutations TO '{_sql_quote(output_parquet)}' (FORMAT PARQUET, COMPRESSION ZSTD);"
+                )
+            else:
+                sql = (
+                    "CREATE TABLE mutations (file VARCHAR, line INTEGER, status VARCHAR, mutator VARCHAR, "
+                    "description VARCHAR, before_code VARCHAR, after_code VARCHAR, duration_ms INTEGER, error VARCHAR); "
+                    f"COPY mutations TO '{_sql_quote(output_parquet)}' (FORMAT PARQUET, COMPRESSION ZSTD);"
+                )
+            _run_duckdb_cli(sql)
+        finally:
+            os.unlink(ndjson_path)
 
     write_summary_tsv(by_file, output_summary)
 
@@ -112,26 +167,41 @@ def write_summary_tsv(by_file: dict, path: str) -> None:
 def merge_parquets(inputs: list[str], output_parquet: str, output_summary: str, fail_at: float) -> None:
     try:
         import duckdb
-    except ImportError as exc:
-        raise SystemExit(f"duckdb python package is required: {exc}") from exc
+    except ImportError:
+        duckdb = None
 
     if not inputs:
         raise SystemExit("No input parquet files provided")
 
-    con = duckdb.connect(":memory:")
     quoted = ", ".join(f"'{_sql_quote(p)}'" for p in inputs)
-    con.execute(f"CREATE TABLE merged AS SELECT * FROM read_parquet([{quoted}])")
     os.makedirs(os.path.dirname(output_parquet) or ".", exist_ok=True)
-    con.execute(f"COPY merged TO '{_sql_quote(output_parquet)}' (FORMAT PARQUET, COMPRESSION ZSTD)")
 
-    rows = con.execute(
-        """
-        SELECT file, status, count(*) AS cnt
-        FROM merged
-        GROUP BY file, status
-        """
-    ).fetchall()
-    con.close()
+    if duckdb is not None:
+        con = duckdb.connect(":memory:")
+        con.execute(f"CREATE TABLE merged AS SELECT * FROM read_parquet([{quoted}])")
+        con.execute(f"COPY merged TO '{_sql_quote(output_parquet)}' (FORMAT PARQUET, COMPRESSION ZSTD)")
+        rows = con.execute(
+            """
+            SELECT file, status, count(*) AS cnt
+            FROM merged
+            GROUP BY file, status
+            """
+        ).fetchall()
+        con.close()
+    else:
+        sql = (
+            f"CREATE TABLE merged AS SELECT * FROM read_parquet([{quoted}]); "
+            f"COPY merged TO '{_sql_quote(output_parquet)}' (FORMAT PARQUET, COMPRESSION ZSTD); "
+            "SELECT file, status, count(*) AS cnt FROM merged GROUP BY file, status;"
+        )
+        out = _run_duckdb_cli(sql)
+        rows = []
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("|")
+            if len(parts) == 3:
+                rows.append((parts[0], parts[1], int(parts[2])))
 
     by_file = defaultdict(lambda: defaultdict(int))
     totals = defaultdict(int)
