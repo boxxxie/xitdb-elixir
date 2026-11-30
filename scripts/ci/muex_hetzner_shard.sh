@@ -66,7 +66,7 @@ runcmd:
     if ! command -v beszel-agent >/dev/null 2>&1; then
       curl -sL https://get.beszel.dev -o /tmp/install-agent.sh
       chmod +x /tmp/install-agent.sh
-      /tmp/install-agent.sh -p 45876 -t "${BESZEL_TOKEN}" -url "${BESZEL_HUB_URL}" || true
+      /tmp/install-agent.sh -p 45876 -k "${BESZEL_KEY:-}" -t "${BESZEL_TOKEN}" -url "${BESZEL_HUB_URL}" || true
       rm -f /tmp/install-agent.sh
     fi
     mkdir -p /etc/systemd/system/beszel-agent.service.d
@@ -74,6 +74,7 @@ runcmd:
     [Service]
     Environment="HUB_URL=${BESZEL_HUB_URL}"
     Environment="TOKEN=${BESZEL_TOKEN}"
+    Environment="KEY=${BESZEL_KEY:-}"
     INNER
     systemctl daemon-reload
     systemctl enable beszel-agent || true
