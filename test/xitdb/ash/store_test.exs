@@ -1275,5 +1275,76 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         File.rm_rf(path)
       end
     end
+
+    test "nested with_as_of and transact inside with_as_of restore process dict state; fence_snapshot_with_epoch branches on db_ref" do
+      {store, _pid} = start_ephemeral_store()
+
+      {:ok, :v1} =
+        Store.mutate(store, fn {db, moment} ->
+          {:ok, db2} = Xitdb.transact_ops(db, [{:put, "k", "v1"}], base_moment: moment)
+          {:ok, {db2, Xitdb.moment_count(db2) - 1}, :v1}
+        end)
+
+      m1 = Store.current_db(store).moment
+
+      {:ok, :v2} =
+        Store.mutate(store, fn {db, moment} ->
+          {:ok, db2} = Xitdb.transact_ops(db, [{:put, "k", "v2"}], base_moment: moment)
+          {:ok, {db2, Xitdb.moment_count(db2) - 1}, :v2}
+        end)
+
+      m2 = Store.current_db(store).moment
+
+      # Nested with_as_of restores outer pin on inner exit and clears on outer exit
+      Store.with_as_of(store, m1, fn ->
+        assert Store.root(store)["k"] == "v1"
+
+        Store.with_as_of(store, m2, fn ->
+          assert Store.root(store)["k"] == "v2"
+        end)
+
+        assert Store.root(store)["k"] == "v1"
+
+        # transact inside with_as_of temporarily clears as_of, then restores it
+        assert {:ok, :v3} =
+                 Store.transact(store, fn ->
+                   assert Store.root(store)["k"] == "v2"
+
+                   {:ok, :v3} =
+                     Store.mutate(store, fn {db, moment} ->
+                       {:ok, db2} =
+                         Xitdb.transact_ops(db, [{:put, "k", "v3"}], base_moment: moment)
+
+                       {:ok, {db2, Xitdb.moment_count(db2) - 1}, :v3}
+                     end)
+
+                   :v3
+                 end)
+
+        # Restored to outer m1 pin
+        assert Store.root(store)["k"] == "v1"
+      end)
+
+      # Cleared after outer with_as_of exits
+      assert Process.get({:xitdb_as_of_db, store}) == nil
+      assert Store.root(store)["k"] == "v3"
+
+      # Backend.fence_snapshot_with_epoch: same db_ref uses provided bump_result; different db_ref bumps its own
+      db_a = Xitdb.open!(backend: :memory)
+      db_b = Xitdb.open!(backend: :memory)
+
+      on_exit(fn ->
+        Xitdb.close(db_a)
+        Xitdb.close(db_b)
+      end)
+
+      assert {:ok, {%Xitdb{write_epoch: 999}, 0}} =
+               Xitdb.Ash.Store.Backend.fence_snapshot_with_epoch({db_a, 0}, db_a, {:ok, 999})
+
+      assert {:ok, {%Xitdb{write_epoch: epoch_b}, 0}} =
+               Xitdb.Ash.Store.Backend.fence_snapshot_with_epoch({db_b, 0}, db_a, {:ok, 999})
+
+      assert epoch_b != 999
+    end
   end
 end

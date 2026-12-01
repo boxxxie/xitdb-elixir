@@ -547,6 +547,81 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       assert pre_cursor["entries"]["seed"] == "from_template"
     end
 
+    test "active lease holder crash reconciles tip and hands off to waiter; stale expiry and queued cancel do not disturb active lease" do
+      store = start_sandboxed_store()
+      assert :ok = TestSandbox.checkout([store])
+      on_exit(fn -> TestSandbox.checkin([store]) end)
+
+      owner = self()
+      [{_, coord_pid}] = :ets.lookup(:xitdb_ash_sandbox_checkouts, {:coord, store, owner})
+
+      # 1. Active lease holder crashes while holding write lease; queued waiter takes over cleanly
+      holder =
+        spawn(fn ->
+          TestSandbox.allow([store], owner, self())
+
+          Store.transact(store, fn ->
+            {:ok, :staged} =
+              Store.mutate(store, fn {db, moment} ->
+                {:ok, db2} =
+                  Xitdb.transact_ops(db, [{:put, "entries[\"crashed\"]", "bad"}],
+                    base_moment: moment
+                  )
+
+                {:ok, {db2, Xitdb.moment_count(db2) - 1}, :staged}
+              end)
+
+            send(owner, {:holder_ready, self()})
+            Process.sleep(:infinity)
+          end)
+        end)
+
+      TestSandbox.allow([store], owner, holder)
+      assert_receive {:holder_ready, ^holder}, 2_000
+
+      waiter =
+        Task.async(fn ->
+          Store.transact(store, fn ->
+            {:ok, :waiter_committed} =
+              Store.mutate(store, fn {db, moment} ->
+                {:ok, db2} =
+                  Xitdb.transact_ops(db, [{:put, "entries[\"after_crash\"]", "ok"}],
+                    base_moment: moment
+                  )
+
+                {:ok, {db2, Xitdb.moment_count(db2) - 1}, :waiter_committed}
+              end)
+
+            :waiter_committed
+          end)
+        end)
+
+      wait_until_sandbox(fn ->
+        not :queue.is_empty(:sys.get_state(coord_pid).queues[store].waiters)
+      end)
+
+      # Stale :xitdb_lease_expired and non-active :cancel_waiter must not disturb active holder
+      send(coord_pid, {:xitdb_lease_expired, store, make_ref()})
+      GenServer.cast(coord_pid, {:cancel_waiter, store, make_ref()})
+      _ = :sys.get_state(coord_pid)
+      assert :sys.get_state(coord_pid).queues[store].active.holder == holder
+
+      # Kill active holder -> coordinator reconciles tip and grants lease to waiter
+      Process.exit(holder, :kill)
+      assert {:ok, :waiter_committed} = Task.await(waiter, 2_000)
+      assert Store.root(store)["entries"]["crashed"] == nil
+      assert Store.root(store)["entries"]["after_crash"] == "ok"
+
+      # 2. allow/3 raises ArgumentError when owner has not checked out the store
+      non_owner = spawn(fn -> receive do: (:stop -> :ok) end)
+
+      assert_raise ArgumentError, ~r/has not checked out/, fn ->
+        TestSandbox.allow([store], non_owner, self())
+      end
+
+      send(non_owner, :stop)
+    end
+
     defp wait_until_sandbox(pred, attempts \\ 200)
     defp wait_until_sandbox(_pred, 0), do: flunk("Sandbox condition not met")
 

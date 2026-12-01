@@ -2482,6 +2482,115 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                    }
                  )
       end
+
+      test "DataLayer boundary callbacks, db overrides, and relational fallback true/false" do
+        import Ash.Expr
+
+        assert Xitdb.Ash.DataLayer.prefer_lateral_join_for_many_to_many?() == false
+
+        org =
+          Organization
+          |> Ash.Changeset.for_create(:create, %{name: "AlphaOrg", slug: "alpha-org"})
+          |> Ash.create!(authorize?: false)
+
+        poster =
+          User
+          |> Ash.Changeset.for_create(:create, %{email: "alpha-poster@example.com"})
+          |> Ash.create!(authorize?: false)
+
+        deal =
+          Deal
+          |> Ash.Changeset.for_create(:create, %{
+            title: "AlphaDeal",
+            poster_id: poster.id,
+            organization_id: org.id
+          })
+          |> Ash.create!(authorize?: false)
+
+        mdm_db = TestMdmStore.current_db()
+
+        snapshot_moment =
+          Xitdb.moment_count(%Xitdb{db_ref: mdm_db.db_ref, backend: :memory}) - 1
+
+        _org_v2 =
+          org
+          |> Ash.Changeset.for_update(:update, %{name: "BetaOrg"})
+          |> Ash.update!(authorize?: false)
+
+        # :data_layer => %{as_of: moment} and :data_layer => %{xitdb_moment: moment}
+        q_base = Xitdb.Ash.DataLayer.resource_to_query(Organization, TestDomain)
+
+        assert {:ok, [%{name: "AlphaOrg"}]} =
+                 Xitdb.Ash.DataLayer.run_query(
+                   %{q_base | context: %{data_layer: %{as_of: snapshot_moment}}},
+                   Organization
+                 )
+
+        assert {:ok, [%{name: "AlphaOrg"}]} =
+                 Xitdb.Ash.DataLayer.run_query(
+                   %{q_base | context: %{data_layer: %{xitdb_moment: snapshot_moment}}},
+                   Organization
+                 )
+
+        # Non-map context falls back to :none (current db)
+        assert {:ok, [%{name: "BetaOrg"}]} =
+                 Xitdb.Ash.DataLayer.run_query(%{q_base | context: nil}, Organization)
+
+        # calculate/3 with record in source_context and boolean relational fallback returning true and false
+        unloaded_deal = %{deal | organization: %Ash.NotLoaded{field: :organization}}
+
+        assert {:ok, [true, false]} =
+                 Xitdb.Ash.DataLayer.calculate(
+                   Deal,
+                   [
+                     expr(organization.name == "BetaOrg"),
+                     expr(organization.name == "NonExistentOrg")
+                   ],
+                   %{
+                     domain: TestDomain,
+                     source_context: %{record: unloaded_deal},
+                     calculation_context: %Ash.Resource.Calculation.Context{
+                       domain: TestDomain,
+                       resource: Deal,
+                       source_context: %{record: unloaded_deal}
+                     }
+                   }
+                 )
+
+        # calculate/3 with nil record evaluating constant expression
+        assert {:ok, [42]} =
+                 Xitdb.Ash.DataLayer.calculate(Deal, [expr(40 + 2)], %{domain: TestDomain})
+
+        # run_aggregate_query telemetry emits status: :error on aggregate failure
+        test_pid = self()
+        handler_id = "dl-agg-err-#{System.unique_integer([:positive])}"
+
+        :telemetry.attach(
+          handler_id,
+          [:xitdb, :ash, :aggregate_query, :stop],
+          fn _event, _meas, meta, _cfg -> send(test_pid, {:agg_meta, meta}) end,
+          nil
+        )
+
+        on_exit(fn -> :telemetry.detach(handler_id) end)
+
+        bad_agg = %Ash.Query.Aggregate{
+          name: :bad_agg,
+          kind: :count,
+          relationship_path: [],
+          query: Ash.Query.new(Organization)
+        }
+
+        bad_q = %{
+          q_base
+          | filter: %Ash.Filter{expression: %Ash.Query.Call{name: :nonexistent_fn, args: [1]}}
+        }
+
+        assert {:error, _} =
+                 Xitdb.Ash.DataLayer.run_aggregate_query(bad_q, [bad_agg], Organization)
+
+        assert_receive {:agg_meta, %{status: :error}}
+      end
     end
   end
 end
