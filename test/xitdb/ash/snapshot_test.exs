@@ -91,4 +91,48 @@ defmodule Xitdb.Ash.SnapshotTest do
       end
     end
   end
+
+  test "validates guards, current_db_or_nil/1, and $callers named/nil lookup", %{db: db} do
+    # Unstarted store returns nil from current_db_or_nil/1
+    assert Snapshot.current_db_or_nil(MockStore) == nil
+
+    # Guard rejections (via apply/3 to avoid static type warnings)
+    assert_raise FunctionClauseError, fn -> apply(Snapshot, :put_base, ["not_atom", db, []]) end
+
+    assert_raise FunctionClauseError, fn ->
+      apply(Snapshot, :put_base, [MockStore, db, :not_list])
+    end
+
+    assert_raise FunctionClauseError, fn ->
+      apply(Snapshot, :swap_compacted_base, [MockStore, db, -2])
+    end
+
+    assert_raise FunctionClauseError, fn -> apply(Snapshot, :advance_moment, [MockStore, -1]) end
+    assert_raise FunctionClauseError, fn -> apply(Snapshot, :as_of, [MockStore, "0"]) end
+
+    assert_raise FunctionClauseError, fn ->
+      apply(Snapshot, :reverse_fks, [MockStore, "not_atom"])
+    end
+
+    Snapshot.put_base(MockStore, db)
+    assert Snapshot.current_db_or_nil(MockStore) == Xitdb.Cursor.empty_root(db.db_ref)
+
+    # $callers with nil and registered atom name
+    {:ok, tx_db} = Xitdb.open(backend: :memory)
+    Process.put({:xitdb_tx_db, MockStore}, tx_db)
+    Process.register(self(), :snapshot_test_caller)
+
+    try do
+      task =
+        Task.async(fn ->
+          Process.put(:"$callers", [nil, :unregistered_caller, :snapshot_test_caller])
+          Snapshot.current_db(MockStore)
+        end)
+
+      assert Task.await(task) == tx_db
+    after
+      Process.unregister(:snapshot_test_caller)
+      Process.delete({:xitdb_tx_db, MockStore})
+    end
+  end
 end
