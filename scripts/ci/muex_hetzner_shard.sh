@@ -101,6 +101,7 @@ for stype in ${SERVER_TYPES}; do
       --image "${SNAPSHOT_REF}" \
       --ssh-key "${KEY_NAME}" \
       --label "ephemeral=true" \
+      --label "purpose=muex" \
       --label "shard=${SHARD_NAME}" \
       "${USER_DATA_ARGS[@]}" 2>&1 >/dev/null)"; then
       CREATED=1
