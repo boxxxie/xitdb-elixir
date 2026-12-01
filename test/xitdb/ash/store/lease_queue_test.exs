@@ -1,4 +1,4 @@
-defmodule Xitdb.Ash.Store.LeaseQueueTest do
+defmodule Xitdb.Ash.Store.LeaseQueueBoundaryTest do
   use ExUnit.Case, async: true
 
   alias Xitdb.Ash.Store.LeaseQueue
