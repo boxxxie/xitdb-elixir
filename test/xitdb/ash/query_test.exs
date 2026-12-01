@@ -2053,7 +2053,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
 
       test "indexed range tightening and contradictory bounds return exact results (kills L951-980)" do
-        _orgs = seed_orgs!()
+        orgs = seed_orgs!()
+        top_tier = Enum.find(orgs, &(&1.id == 1)).tier
 
         # Lower-bound tightening in both orders (key1 > key2 and key2 > key1) + exclusive vs inclusive
         assert [1] ==
@@ -2090,6 +2091,21 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                  Org
                  |> Ash.Query.filter(score >= 95 and score <= 80)
                  |> Ash.read!()
+
+        # Verify Stage 1 index narrowing (not just Stage 4 residual filter) uses the tighter lower bound
+        db = PrimaryStore.current_db()
+
+        for q <- [
+              Ash.Query.filter(Org, tier == ^top_tier and score >= 90 and score >= 70),
+              Ash.Query.filter(Org, tier == ^top_tier and score >= 70 and score >= 90),
+              Ash.Query.filter(Org, tier == ^top_tier and score > 85 and score >= 85),
+              Ash.Query.filter(Org, tier == ^top_tier and score >= 85 and score > 85)
+            ] do
+          {:ok, dl_q} = Ash.Query.data_layer_query(q)
+          assert {:ok, [%{id: 1}], stats} = Xitdb.Ash.Query.execute_with_stats(db, dl_q, Org)
+          assert stats.narrowing_strategy == :secondary_index
+          assert stats.candidate_count == 1
+        end
       end
     end
   end

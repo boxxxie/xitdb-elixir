@@ -3136,6 +3136,70 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                  {"pre-2", "distinct-body", "t3"}
                ]
       end
+
+      test "bulk_create upsert on nested_in :many hydrates existing record and cleans up stale secondary index (kills L1262)" do
+        parent =
+          BulkParent
+          |> Ash.Changeset.for_create(:create, %{
+            id: 901,
+            name: "NestedUpsertParent",
+            slug: "nested-upsert-parent",
+            sector: "tech"
+          })
+          |> Ash.create!(domain: BulkDomain)
+
+        %Ash.BulkResult{status: :success, records: [c1]} =
+          Ash.bulk_create!(
+            [
+              %{
+                id: 9001,
+                parent_id: parent.id,
+                code: "nc-1",
+                tag: "old-nested-tag",
+                label: "Original Label"
+              }
+            ],
+            BulkChild,
+            :create,
+            domain: BulkDomain,
+            return_records?: true
+          )
+
+        assert c1.tag == "old-nested-tag"
+
+        # Re-upsert existing nested child with new indexed :tag
+        %Ash.BulkResult{status: :success, records: [c1_updated]} =
+          Ash.bulk_create!(
+            [
+              %{
+                id: 9001,
+                parent_id: parent.id,
+                code: "nc-1",
+                tag: "new-nested-tag",
+                label: "Updated Label"
+              }
+            ],
+            BulkChild,
+            :create,
+            domain: BulkDomain,
+            upsert?: true,
+            upsert_identity: :unique_code,
+            upsert_fields: [:tag, :label],
+            return_records?: true
+          )
+
+        assert c1_updated.tag == "new-nested-tag"
+
+        assert [] ==
+                 BulkChild
+                 |> Ash.Query.filter(tag == "old-nested-tag")
+                 |> Ash.read!(domain: BulkDomain)
+
+        assert [%{id: 9001, tag: "new-nested-tag", label: "Updated Label"}] =
+                 BulkChild
+                 |> Ash.Query.filter(tag == "new-nested-tag")
+                 |> Ash.read!(domain: BulkDomain)
+      end
     end
   end
 end
