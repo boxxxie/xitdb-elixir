@@ -33,8 +33,8 @@ SERVER_TYPES="${MUEX_SERVER_TYPES:-${MUEX_SERVER_TYPE:-cx43} cpx42 cx53 cpx52 cp
 LOCATIONS="${MUEX_LOCATIONS:-fsn1 nbg1 hel1}"
 TEST_PATHS="${MUEX_TEST_PATHS:-test/**/*_test.exs,test/**/*_spec.exs}"
 DEADLINE_MIN="${MUEX_DEADLINE_MIN:-90}"
-CONCURRENCY="${MUEX_CONCURRENCY:-16}"
-TIMEOUT_MS="${MUEX_TIMEOUT_MS:-20000}"
+CONCURRENCY="${MUEX_CONCURRENCY:-8}"
+TIMEOUT_MS="${MUEX_TIMEOUT_MS:-30000}"
 
 mkdir -p .tmp/bin
 export PATH="${PWD}/.tmp/bin:${HOME}/.local/bin:/usr/local/bin:${PATH}"
