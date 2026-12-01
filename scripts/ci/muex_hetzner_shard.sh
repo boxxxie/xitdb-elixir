@@ -75,6 +75,7 @@ runcmd:
     Environment="HUB_URL=${BESZEL_HUB_URL}"
     Environment="TOKEN=${BESZEL_TOKEN}"
     Environment="KEY=${BESZEL_KEY:-}"
+    Environment="BESZEL_LIFECYCLE=ephemeral"
     INNER
     systemctl daemon-reload
     systemctl enable beszel-agent || true
