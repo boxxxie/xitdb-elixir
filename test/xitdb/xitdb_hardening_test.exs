@@ -4,7 +4,7 @@ defmodule Xitdb.HardeningTest do
   alias Xitdb.{Cursor, Error}
 
   test "open/0 defaults, compact/1 memory vs file backend, and max_decompressed_bytes boundaries" do
-    {:ok, db} = Xitdb.open()
+    {:ok, db} = Xitdb.open(backend: :memory)
     on_exit(fn -> Xitdb.close(db) end)
     assert db.backend == :memory
 

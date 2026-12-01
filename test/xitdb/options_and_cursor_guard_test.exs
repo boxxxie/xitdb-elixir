@@ -50,6 +50,21 @@ defmodule Xitdb.OptionsAndCursorGuardTest do
               end)
   end
 
+  test "open/1 requires explicit :backend and rejects :path with :memory" do
+    assert {:error, %Error{reason: :invalid_options}} = Xitdb.open([])
+    assert {:error, %Error{reason: :invalid_options}} = Xitdb.open(path: "/tmp/should_fail.xit")
+
+    assert {:error,
+            %Error{
+              reason: :unexpected_path,
+              details: %{backend: :memory, path: "/tmp/should_fail.xit"}
+            }} =
+             Xitdb.open(backend: :memory, path: "/tmp/should_fail.xit")
+
+    assert {:error, %Error{reason: :missing_path, details: %{backend: :buffered_file}}} =
+             Xitdb.open(backend: :buffered_file)
+  end
+
   test "index_rules applies identically across map, %Cursor{} callback, map-returning callback, and transact_ops/tx" do
     db = Xitdb.open!(backend: :memory)
     rules = [{:index_on, :users, :email, "email->user_id"}]
