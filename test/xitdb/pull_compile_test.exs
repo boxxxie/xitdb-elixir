@@ -99,4 +99,50 @@ defmodule Xitdb.PullCompileTest do
       )
     end
   end
+
+  test "compile/1 and compile!/1 handle binary patterns, string wildcards, and invalid inputs" do
+    assert {:ok, "{a, b}"} = Pull.compile("  {a, b}  ")
+    assert "{a, b}" = Pull.compile!("  {a, b}  ")
+    assert {:ok, "*"} = Pull.compile(["*"])
+    assert "*" = Pull.compile!(["*"])
+    assert "{*, a}" = Pull.compile!(["*", "a"])
+
+    for invalid <- [
+          "",
+          "   ",
+          123,
+          [nil],
+          [true],
+          [false],
+          [""],
+          [{:a, {:not_slice, 1, 2}}],
+          [{:a, {{:not_slice, 1, 2}, [:b]}}],
+          [{:a, {0..1, :not_a_list}}],
+          [{123, [:a]}],
+          [{nil, [:a]}],
+          [{true, [:a]}],
+          [{"", [:a]}]
+        ] do
+      assert {:error, %Error{reason: :invalid_pull_pattern}} = Pull.compile(invalid)
+      assert_raise ArgumentError, fn -> Pull.compile!(invalid) end
+    end
+  end
+
+  test "split_wildcard_plan/1 and merge_wildcard_results/2 handle braces, quotes, and non-maps" do
+    assert {:single, "*"} = Pull.split_wildcard_plan(" * ")
+    assert {:single, "*"} = Pull.split_wildcard_plan("{*}")
+    assert {:single, "{a, b}"} = Pull.split_wildcard_plan("{a, b}")
+    assert {:single, "{unclosed"} = Pull.split_wildcard_plan("{unclosed")
+    assert {:single, "{}"} = Pull.split_wildcard_plan("{}")
+
+    assert {:merge_top, "*", "{a, b{c, d}, e[0..2]}"} =
+             Pull.split_wildcard_plan("{*, a, b{c, d}, e[0..2]}")
+
+    assert {:merge_top, "*", ~s({["a,b"], 'c,d', "e\\",f"})} =
+             Pull.split_wildcard_plan(~s({*, ["a,b"], 'c,d', "e\\",f"}))
+
+    assert %{a: 1, b: 3, c: 4} = Pull.merge_wildcard_results(%{a: 1, b: 2}, %{b: 3, c: 4})
+    assert %{b: 3} = Pull.merge_wildcard_results(:not_a_map, %{b: 3})
+    assert :not_a_map = Pull.merge_wildcard_results(%{a: 1}, :not_a_map)
+  end
 end
