@@ -1098,5 +1098,101 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         assert {:ok, "10:15:30"} = Codec.dump_attribute(nil_time_attr, ~T[10:15:30])
       end
     end
+
+    describe "Codec boundary hardening" do
+      defmodule UnsignedPkRecord do
+        use Ash.Resource,
+          domain: nil,
+          data_layer: Xitdb.Ash.DataLayer,
+          validate_domain_inclusion?: false
+
+        xitdb do
+          store Xitdb.Ash.CodecTest.DummyStore
+          collection :unsigned_pk_records
+        end
+
+        actions do
+          defaults([:read])
+        end
+
+        attributes do
+          attribute(:id, Xitdb.Ash.Types.UnsignedInteger,
+            primary_key?: true,
+            allow_nil?: false,
+            public?: true
+          )
+
+          attribute(:signed_val, :integer, public?: true)
+          attribute(:meta, :map, public?: true)
+        end
+      end
+
+      test "to_cursor_map integer fast-path honors @min_i64 and @max_i64 bounds" do
+        min_i64 = -9_223_372_036_854_775_808
+        max_i64 = 9_223_372_036_854_775_807
+
+        assert {:ok, %{"signed_val" => ^min_i64}} =
+                 Codec.to_cursor_map(UnsignedPkRecord, %UnsignedPkRecord{
+                   id: 1,
+                   signed_val: min_i64
+                 })
+
+        assert {:ok, %{"signed_val" => ^max_i64}} =
+                 Codec.to_cursor_map(UnsignedPkRecord, %UnsignedPkRecord{
+                   id: 1,
+                   signed_val: max_i64
+                 })
+
+        assert {:error, _} =
+                 Codec.to_cursor_map(UnsignedPkRecord, %UnsignedPkRecord{
+                   id: 1,
+                   signed_val: min_i64 - 1
+                 })
+      end
+
+      test "encode_doc_id handles atoms, nil, integers, and binaries" do
+        assert Codec.encode_doc_id(:alpha) == "alpha"
+        assert Codec.encode_doc_id(nil) == ""
+        assert Codec.encode_doc_id(42) == "42"
+        assert Codec.encode_doc_id("abc") == "abc"
+      end
+
+      test "decode_doc_id validates unsigned_integer PK bounds" do
+        assert {:ok, 0} = Codec.decode_doc_id(UnsignedPkRecord, "0")
+
+        assert {:ok, @max_u64} =
+                 Codec.decode_doc_id(UnsignedPkRecord, Integer.to_string(@max_u64))
+
+        assert {:error, {:invalid_integer_pk, "-1"}} =
+                 Codec.decode_doc_id(UnsignedPkRecord, "-1")
+
+        overflow = Integer.to_string(@max_u64 + 1)
+
+        assert {:error, {:invalid_integer_pk, ^overflow}} =
+                 Codec.decode_doc_id(UnsignedPkRecord, overflow)
+      end
+
+      test "from_cursor materializes plain maps and custom Enumerables (list-like and kv-like)" do
+        kv_stream = Stream.map([{:a, 1}, {:b, "two"}], & &1)
+
+        assert {:ok, loaded} =
+                 Codec.from_cursor(UnsignedPkRecord, %{
+                   "id" => 7,
+                   "meta" => %{
+                     "nested" => %{"flag" => true, "count" => 3, "empty" => nil},
+                     "range" => 1..3,
+                     "kv" => kv_stream
+                   }
+                 })
+
+        assert loaded.id == 7
+
+        assert loaded.meta == %{
+                 "nested" => %{"flag" => true, "count" => 3, "empty" => nil},
+                 "range" => [1, 2, 3],
+                 "kv" => %{"a" => 1, "b" => "two"}
+               }
+      end
+    end
   end
 end
