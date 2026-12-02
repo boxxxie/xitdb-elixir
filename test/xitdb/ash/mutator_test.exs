@@ -3200,6 +3200,33 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                  |> Ash.Query.filter(tag == "new-nested-tag")
                  |> Ash.read!(domain: BulkDomain)
       end
+
+      test "row_group bulk_create applies fallback_tenant only when changeset.tenant is nil (kills L2015)" do
+        cs1 =
+          Ash.Changeset.for_create(BulkRowGroupDoc, :create, %{
+            id: 7001,
+            title: "Fallback Tenant Doc",
+            body: String.duplicate("columnar-body-", 4)
+          })
+
+        cs2 =
+          BulkRowGroupDoc
+          |> Ash.Changeset.for_create(:create, %{
+            id: 7002,
+            title: "Explicit Tenant Doc",
+            body: String.duplicate("columnar-body-", 4)
+          })
+          |> Ash.Changeset.set_tenant("rg_explicit")
+
+        assert {:ok, [r1, r2]} =
+                 Xitdb.Ash.Mutator.bulk_create(BulkRowGroupDoc, [cs1, cs2],
+                   tenant: "rg_fallback",
+                   return_records?: true
+                 )
+
+        assert Ash.Resource.get_metadata(r1, :tenant) == "rg_fallback"
+        assert Ash.Resource.get_metadata(r2, :tenant) == "rg_explicit"
+      end
     end
   end
 end

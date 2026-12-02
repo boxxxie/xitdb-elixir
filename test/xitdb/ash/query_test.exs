@@ -2107,6 +2107,60 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           assert stats.candidate_count == 1
         end
       end
+
+      test "preresolve_unrelated_exists leaves non-Xitdb data_layer resources untouched (kills L1635)" do
+        defmodule SimpleExternalRes do
+          use Ash.Resource,
+            domain: nil,
+            data_layer: Ash.DataLayer.Simple,
+            validate_domain_inclusion?: false
+
+          attributes do
+            integer_primary_key(:id)
+            attribute(:name, :string, public?: true)
+          end
+
+          actions do
+            defaults([:read])
+          end
+        end
+
+        db = PrimaryStore.current_db()
+
+        ext_exists = %Ash.Query.Exists{
+          related?: false,
+          at_path: [],
+          resource: SimpleExternalRes,
+          expr: true
+        }
+
+        assert ^ext_exists =
+                 Xitdb.Ash.Query.preresolve_unrelated_exists(
+                   db,
+                   Org,
+                   ext_exists,
+                   nil,
+                   Domain,
+                   %{}
+                 )
+
+        nil_exists = %Ash.Query.Exists{
+          related?: false,
+          at_path: [],
+          resource: nil,
+          expr: true
+        }
+
+        assert ^nil_exists =
+                 Xitdb.Ash.Query.preresolve_unrelated_exists(
+                   db,
+                   Org,
+                   nil_exists,
+                   nil,
+                   Domain,
+                   %{}
+                 )
+      end
     end
   end
 end
