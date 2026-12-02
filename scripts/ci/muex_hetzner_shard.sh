@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Runs one sharded `mix muex` job on an ephemeral Hetzner cx43 VM baked from
-# snapshot `462520062` (`xitdb-muex-cx43`), converts the JSON report to ZSTD
+# snapshot `463609822` (`xitdb-muex-cx43`), converts the JSON report to ZSTD
 # Parquet, deletes the raw JSON, and copies only the Parquet + TSV summary back
 # to the CI job.
 
@@ -17,8 +17,10 @@ if [ -z "${SHARD_FILES:-}" ]; then
     cursor)       SHARD_FILES="lib/xitdb/cursor.ex" ;;
     search)       SHARD_FILES="lib/xitdb/ash/search.ex" ;;
     indexer)      SHARD_FILES="lib/xitdb/ash/indexer.ex" ;;
-    core_and_ash) SHARD_FILES="lib/xitdb.ex,lib/xitdb/ash/data_layer.ex,lib/xitdb/ash/codec.ex,lib/xitdb/ash/store.ex,lib/xitdb/ash/test_sandbox.ex" ;;
-    remaining)    SHARD_FILES="lib/xitdb/ash/store/snapshot.ex,lib/xitdb/ash/store/lease_queue.ex,lib/xitdb/cache_owner.ex,lib/xitdb/pull.ex,lib/xitdb/selector.ex,lib/xitdb/dsl.ex,lib/xitdb/dsl/path_compiler.ex,lib/xitdb/tx_compiler.ex,lib/xitdb/columnar.ex,lib/xitdb/columnar/page.ex,lib/xitdb/compression.ex,lib/xitdb/ash/types/ranged_unit.ex" ;;
+    core_and_ash)      SHARD_FILES="lib/xitdb.ex,lib/xitdb/ash/data_layer.ex,lib/xitdb/ash/codec.ex,lib/xitdb/ash/store.ex,lib/xitdb/ash/test_sandbox.ex" ;;
+    remaining_storage) SHARD_FILES="lib/xitdb/columnar.ex,lib/xitdb/columnar/page.ex,lib/xitdb/compression.ex,lib/xitdb/cache_owner.ex,lib/xitdb/ash/store/snapshot.ex,lib/xitdb/ash/store/lease_queue.ex" ;;
+    remaining_dsl)     SHARD_FILES="lib/xitdb/pull.ex,lib/xitdb/selector.ex,lib/xitdb/dsl.ex,lib/xitdb/dsl/path_compiler.ex,lib/xitdb/tx_compiler.ex,lib/xitdb/ash/types/ranged_unit.ex" ;;
+    remaining)         SHARD_FILES="lib/xitdb/ash/store/snapshot.ex,lib/xitdb/ash/store/lease_queue.ex,lib/xitdb/cache_owner.ex,lib/xitdb/pull.ex,lib/xitdb/selector.ex,lib/xitdb/dsl.ex,lib/xitdb/dsl/path_compiler.ex,lib/xitdb/tx_compiler.ex,lib/xitdb/columnar.ex,lib/xitdb/columnar/page.ex,lib/xitdb/compression.ex,lib/xitdb/ash/types/ranged_unit.ex" ;;
     *)
       echo "ERROR: Unknown SHARD_NAME '${SHARD_NAME}' and SHARD_FILES is not set" >&2
       exit 1
@@ -28,7 +30,7 @@ fi
 
 SERVER_NAME="muex-${CI_JOB_ID}"
 KEY_NAME="muex-key-${CI_JOB_ID}"
-SNAPSHOT_REF="${MUEX_SNAPSHOT:-462520062}"
+SNAPSHOT_REF="${MUEX_SNAPSHOT:-463609822}"
 SERVER_TYPES="${MUEX_SERVER_TYPES:-${MUEX_SERVER_TYPE:-cx43} cpx42 cx53 cpx52 cpx62}"
 LOCATIONS="${MUEX_LOCATIONS:-fsn1 nbg1 hel1}"
 TEST_PATHS="${MUEX_TEST_PATHS:-test/**/*_test.exs,test/**/*_spec.exs}"

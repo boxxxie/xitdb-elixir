@@ -105,7 +105,8 @@ muex:shard:
           - "search"
           - "indexer"
           - "core_and_ash"
-          - "remaining"
+          - "remaining_storage"
+          - "remaining_dsl"
   script:
     - bash scripts/ci/muex_hetzner_shard.sh
   after_script:
