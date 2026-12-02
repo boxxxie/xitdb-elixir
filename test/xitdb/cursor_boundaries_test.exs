@@ -74,4 +74,58 @@ defmodule Xitdb.CursorBoundariesTest do
       :ok = Xitdb.close(db)
     end
   end
+
+  test "tx_mode staged edits on counted_map/sorted_map, Enum.member? with overrides/deletes, and list overlay index bounds" do
+    {:ok, db} = Xitdb.open(backend: :memory)
+
+    try do
+      {:ok, db} =
+        Xitdb.transact(db, %{
+          "cm" => Xitdb.counted_map(%{"a" => "v1"}),
+          "sm" => Xitdb.sorted_map(%{"b" => "v1"}),
+          "m" => %{"k" => "v1"},
+          "arr" => [%{"x" => 10}, %{"x" => 20}]
+        })
+
+      {:ok, db} =
+        Xitdb.transact(db, fn root ->
+          # Clean tx_mode cursor (no staged edits yet) uses fast-path Enum.member?
+          assert Enum.member?(root["m"], {"k", "v1"})
+
+          # Staging edits inside counted_map (#) and sorted_map ($) canonicalizes override selectors (kills L2658)
+          root = put_in(root["cm"]["a"], "v2")
+          root = put_in(root["sm"]["b"], "v2")
+          assert root["cm"]["a"] == "v2"
+          assert root["sm"]["b"] == "v2"
+
+          # Enum.member? with staged_overrides non-empty (kills L2769)
+          root = put_in(root["m"]["k"], "v2")
+          assert Enum.member?(root["m"], {"k", "v2"})
+          refute Enum.member?(root["m"], {"k", "v1"})
+
+          # Enum.member? with deleted_paths non-empty (kills L2770)
+          {popped, root_del} = pop_in(root["m"]["k"])
+          assert popped == "v2"
+          refute Enum.member?(root_del["m"], {"k", "v2"})
+
+          # List overlay index bounds: idx == 0, idx == 1, idx == -1, idx == 5 (kills L2246)
+          root = put_in(root["arr"], [%{"x" => 100}, %{"x" => 200}])
+          assert root["arr"][0]["x"] == 100
+          assert root["arr"][1]["x"] == 200
+          assert root["arr"][-1]["x"] == 200
+          assert root["arr"][-5] == nil
+          assert root["arr"][5] == nil
+
+          root
+        end)
+
+      snap = Xitdb.db(db)
+      assert snap["cm"]["a"] == "v2"
+      assert snap["sm"]["b"] == "v2"
+      assert snap["m"]["k"] == "v2"
+      assert snap["arr"][0]["x"] == 100
+    after
+      :ok = Xitdb.close(db)
+    end
+  end
 end
