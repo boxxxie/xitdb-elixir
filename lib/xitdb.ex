@@ -87,7 +87,7 @@ defmodule Xitdb do
   @open_schema NimbleOptions.new!(
                  backend: [
                    type: {:in, [:memory, :file, :buffered_file]},
-                   default: :memory,
+                   required: true,
                    doc: "Storage backend (`:memory`, `:file`, or `:buffered_file`)."
                  ],
                  path: [
@@ -176,7 +176,6 @@ defmodule Xitdb do
                     ]
                   )
 
-  @default_open_opts NimbleOptions.validate!([], @open_schema)
   @default_transact_opts NimbleOptions.validate!([], @transact_schema)
   @default_query_opts NimbleOptions.validate!([], @query_schema)
   @default_compact_opts NimbleOptions.validate!([], @compact_schema)
@@ -205,37 +204,42 @@ defmodule Xitdb do
   #{NimbleOptions.docs(@open_schema)}
   """
   @spec open(keyword()) :: {:ok, t()} | {:error, Error.t()}
-  def open(opts \\ []) do
+  def open(opts) do
     with {:ok, validated} <- validate_opts(opts, @open_schema) do
       backend = validated[:backend]
       path = validated[:path]
       hash = validated[:hash]
       read_only = validated[:read_only]
 
-      if backend in [:file, :buffered_file] and path == "" do
-        {:error, %Error{reason: :missing_path, details: %{backend: backend}}}
-      else
-        case NIF.nif_open(backend, path, hash, read_only) do
-          {:ok, db_ref} ->
-            {:ok,
-             %__MODULE__{
-               db_ref: db_ref,
-               backend: backend,
-               path: path,
-               hash: hash,
-               read_only: read_only
-             }}
+      cond do
+        backend in [:file, :buffered_file] and path == "" ->
+          {:error, %Error{reason: :missing_path, details: %{backend: backend}}}
 
-          {:error, reason} ->
-            {:error, %Error{reason: reason}}
-        end
+        backend == :memory and path != "" ->
+          {:error, %Error{reason: :unexpected_path, details: %{backend: :memory, path: path}}}
+
+        true ->
+          case NIF.nif_open(backend, path, hash, read_only) do
+            {:ok, db_ref} ->
+              {:ok,
+               %__MODULE__{
+                 db_ref: db_ref,
+                 backend: backend,
+                 path: path,
+                 hash: hash,
+                 read_only: read_only
+               }}
+
+            {:error, reason} ->
+              {:error, %Error{reason: reason}}
+          end
       end
     end
   end
 
   @doc "Same as `open/1`, but raises `Xitdb.Error` on failure."
   @spec open!(keyword()) :: t()
-  def open!(opts \\ []), do: opts |> open() |> Error.unwrap!()
+  def open!(opts), do: opts |> open() |> Error.unwrap!()
 
   @doc "Flushes and closes the underlying `xitdb` storage handle."
   @spec close(t()) :: :ok
@@ -1661,7 +1665,6 @@ defmodule Xitdb do
   @spec validate_transact_opts(term()) :: {:ok, keyword()} | {:error, Error.t()}
   def validate_transact_opts(opts), do: validate_opts(opts, @transact_schema)
 
-  defp validate_opts([], @open_schema), do: {:ok, @default_open_opts}
   defp validate_opts([], @transact_schema), do: {:ok, @default_transact_opts}
   defp validate_opts([], @query_schema), do: {:ok, @default_query_opts}
   defp validate_opts([], @compact_schema), do: {:ok, @default_compact_opts}

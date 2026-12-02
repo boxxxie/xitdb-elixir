@@ -899,7 +899,7 @@ defmodule Xitdb.Ash.SearchTest do
         fun.()
       end
 
-      small_db = Xitdb.open!()
+      small_db = Xitdb.open!(backend: :memory)
 
       {:ok, small_db} =
         Xitdb.transact_ops(
@@ -986,7 +986,7 @@ defmodule Xitdb.Ash.SearchTest do
 
       # doc_count > 0 with total_len == 0 returns [] without dividing by zero (kills L647)
       {:ok, zero_len_db} =
-        Xitdb.transact_ops(Xitdb.open!(), [
+        Xitdb.transact_ops(Xitdb.open!(backend: :memory), [
           {:put, ".idx.search.search_profiles.meta.doc_count", 1},
           {:put, ".idx.search.search_profiles.meta.total_len", 0},
           {:init_col, ".idx.search.search_profiles.terms", "sorted_map"},
