@@ -17,6 +17,8 @@ if [ -z "${SHARD_FILES:-}" ]; then
     cursor)       SHARD_FILES="lib/xitdb/cursor.ex" ;;
     search)       SHARD_FILES="lib/xitdb/ash/search.ex" ;;
     indexer)      SHARD_FILES="lib/xitdb/ash/indexer.ex" ;;
+    core_xitdb)        SHARD_FILES="lib/xitdb.ex,lib/xitdb/ash/codec.ex" ;;
+    ash_runtime)       SHARD_FILES="lib/xitdb/ash/data_layer.ex,lib/xitdb/ash/store.ex,lib/xitdb/ash/test_sandbox.ex" ;;
     core_and_ash)      SHARD_FILES="lib/xitdb.ex,lib/xitdb/ash/data_layer.ex,lib/xitdb/ash/codec.ex,lib/xitdb/ash/store.ex,lib/xitdb/ash/test_sandbox.ex" ;;
     remaining_storage) SHARD_FILES="lib/xitdb/columnar.ex,lib/xitdb/columnar/page.ex,lib/xitdb/compression.ex,lib/xitdb/cache_owner.ex,lib/xitdb/ash/store/snapshot.ex,lib/xitdb/ash/store/lease_queue.ex" ;;
     remaining_dsl)     SHARD_FILES="lib/xitdb/pull.ex,lib/xitdb/selector.ex,lib/xitdb/dsl.ex,lib/xitdb/dsl/path_compiler.ex,lib/xitdb/tx_compiler.ex,lib/xitdb/ash/types/ranged_unit.ex" ;;

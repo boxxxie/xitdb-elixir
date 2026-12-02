@@ -104,7 +104,8 @@ muex:shard:
           - "cursor"
           - "search"
           - "indexer"
-          - "core_and_ash"
+          - "core_xitdb"
+          - "ash_runtime"
           - "remaining_storage"
           - "remaining_dsl"
   script:
