@@ -74,4 +74,61 @@ defmodule Xitdb.CompressionBoundariesTest do
       Compression.decompress!({:tagged, "cz", <<0x10, 1, 2>>})
     end
   end
+
+  test "prepare_write/2 default, Collection map vs kv-list, internal root skip_auto, and inline dict_bytes" do
+    big = String.duplicate("compressible-payload-segment-", 40)
+    dict = String.duplicate("compressible-payload-", 10)
+
+    # 2-arity default compress_opt = false passes plain terms through unchanged
+    assert {:ok, %{"a" => "hello"}, []} = Compression.prepare_write(nil, %{"a" => "hello"})
+
+    # Xitdb.Collection map vs kv-list (kills L1175 5-mutant cluster)
+    col_map = %Xitdb.Collection{kind: :sorted_map, data: %{"k" => big}}
+    col_kv = %Xitdb.Collection{kind: :sorted_map, data: [{"k", big}]}
+
+    assert {:ok, %Xitdb.Collection{kind: :sorted_map, data: %{"k" => {:tagged, _, _}}}, []} =
+             Compression.prepare_write(nil, col_map, true)
+
+    assert {:ok, %Xitdb.Collection{kind: :sorted_map, data: [{"k", {:tagged, _, _}}]}, []} =
+             Compression.prepare_write(nil, col_kv, true)
+
+    # Internal root paths (__dicts, __blobs) skip auto-compression; normal paths compress (kills L1263-1265)
+    ops = [
+      {:put, [{:at_moment, 0}, "__dicts", "d1"], big},
+      {:put, ["__blobs", "b1"], big},
+      {:put, ["users", "bio"], big}
+    ]
+
+    assert {:ok,
+            [
+              {:put, [{:at_moment, 0}, "__dicts", "d1"], ^big},
+              {:put, ["__blobs", "b1"], ^big},
+              {:put, ["users", "bio"], {:tagged, _, _}}
+            ], []} = Compression.prepare_write(nil, ops, true)
+
+    # Inline dict_bytes on prepare_write (kills L1277-1278)
+    assert {:ok, %{"body" => {:tagged, _, _}}, []} =
+             Compression.prepare_write(
+               nil,
+               %{"body" => Compression.compress(big, dict_bytes: dict, algorithm: :zlib)},
+               false
+             )
+  end
+
+  test "zlib_inflate_loop rejects streaming output exceeding max_bytes and missing dictionary" do
+    # 128 KB of repeated bytes forces multi-chunk {:continue, out} in :zlib.safeInflate
+    huge = String.duplicate("A", 131_072)
+    {:ok, cz} = Compression.compress_block(huge, :zlib, nil, 6)
+
+    assert {:error, %Error{reason: :decompressed_size_exceeded}} =
+             Compression.decompress_block(:zlib, 131_072, cz, nil, 1024)
+
+    # Dictionary-compressed zlib payload without dict_bytes returns :missing_compression_dictionary
+    dict = String.duplicate("dict-seed-phrase-", 20)
+    raw = String.duplicate("dict-seed-phrase-body-", 30)
+    {:ok, cz_dict} = Compression.compress_block(raw, :zlib, dict, 6)
+
+    assert {:error, %Error{reason: :missing_compression_dictionary}} =
+             Compression.decompress_block(:zlib, byte_size(raw), cz_dict, nil, byte_size(raw))
+  end
 end
