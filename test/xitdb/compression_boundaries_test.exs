@@ -131,4 +131,39 @@ defmodule Xitdb.CompressionBoundariesTest do
     assert {:error, %Error{reason: :missing_compression_dictionary}} =
              Compression.decompress_block(:zlib, byte_size(raw), cz_dict, nil, byte_size(raw))
   end
+
+  test "Dictionary.get/2 on cursor and train_dictionary/2 fallback + >8KB sample paths (kills L515, L550, L623)" do
+    alias Xitdb.Compression.Dictionary
+
+    {:ok, db} = Xitdb.open(backend: :memory)
+
+    try do
+      {:ok, db, dict_bytes} =
+        Dictionary.train_and_put(db, :test_dict, [
+          String.duplicate("shared-header-token-", 20),
+          String.duplicate("shared-header-token-", 20)
+        ])
+
+      snap = Xitdb.db(db)
+      assert Dictionary.get(snap, :test_dict) == dict_bytes
+      assert Dictionary.get(snap, "test_dict") == dict_bytes
+      assert Dictionary.get(snap, :missing_dict) == nil
+
+      # Unique non-repeating samples trigger build_fallback_dictionary and hit remaining <= 0 (kills L623)
+      unique_samples =
+        for i <- 1..20 do
+          "unique-sample-#{i}-" <> Base.encode16(:crypto.strong_rand_bytes(20))
+        end
+
+      fallback_dict = Dictionary.train_dictionary(unique_samples, target_size: 512)
+      assert byte_size(fallback_dict) == 512
+
+      # >8192-byte sample exercises adaptive step sizing in count_kmer_frequencies (kills L550)
+      large_sample = String.duplicate("large-kmer-window-pattern-", 400)
+      large_dict = Dictionary.train_dictionary([large_sample, large_sample], target_size: 512)
+      assert byte_size(large_dict) > 0 and byte_size(large_dict) <= 512
+    after
+      :ok = Xitdb.close(db)
+    end
+  end
 end
