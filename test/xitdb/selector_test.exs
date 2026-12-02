@@ -160,5 +160,32 @@ defmodule Xitdb.SelectorTest do
     refute Selector.bare_key?(<<0x21>>)
     assert Selector.format_key("a~b") == "a~b"
     assert Selector.format_key("a b") == ~s(["a b"])
+
+    for invalid <- [nil, true, false] do
+      assert_raise ArgumentError, fn -> Selector.format_key(invalid) end
+    end
+  end
+
+  test "guards, format_typed_step/2, and quoted escape sequences (kills L64-67, L95-114, L450-462)" do
+    require Xitdb.Selector
+
+    assert Selector.is_valid_selector_start(?.)
+    refute Selector.is_valid_selector_start(?a)
+    assert Selector.is_typed_modifier(:counted)
+    refute Selector.is_typed_modifier(:unknown)
+    assert Selector.is_map_modifier(:sorted)
+    refute Selector.is_map_modifier(:array)
+    assert Selector.is_set_modifier(:hash_set)
+    refute Selector.is_set_modifier(:sorted)
+
+    assert Selector.format_typed_step(:array, 3) == "[3]"
+    assert Selector.format_typed_step(:linked, [2]) == "[[2]]"
+    assert Selector.format_typed_step(:linked, 2) == "[[2]]"
+    assert Selector.format_typed_step(:set, "m") == "%m"
+    assert Selector.format_typed_step(:counted_set, "m") == "#%m"
+    assert Selector.format_typed_step(:sorted_set, "m") == "^m"
+
+    assert [{:hash_map, "a\\b\"c\nd\re\tf"}] ==
+             Selector.parse_selector_steps(~S(["a\\b\"c\nd\re\tf"]))
   end
 end

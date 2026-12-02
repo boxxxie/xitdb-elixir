@@ -135,6 +135,13 @@ defmodule Xitdb.PullCompileTest do
     assert "{a[0..1]}" == Pull.compile!(a: 0..0//1)
     assert "{a[0..0]}" == Pull.compile!(a: {:slice, 0, 0})
     assert "{a[0..2]{b}}" == Pull.compile!(a: {0..1, [:b]})
+
+    # Binary compile!/1 + empty nested list + invalid range bounds (kills L64, L108, L120)
+    assert "{a, b}" == Pull.compile!("{a, b}")
+    assert_raise ArgumentError, fn -> Pull.compile!("") end
+    assert_raise ArgumentError, fn -> Pull.compile!([{:a, {0..1, []}}]) end
+    assert_raise ArgumentError, fn -> Pull.compile!([{:a, -1..2//1}]) end
+    assert_raise ArgumentError, fn -> Pull.compile!([{:a, 2..1//1}]) end
   end
 
   test "split_wildcard_plan/1 and merge_wildcard_results/2 handle braces, quotes, escapes, and empty items" do
