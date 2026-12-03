@@ -2259,6 +2259,92 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         end
       end
 
+      defmodule BulkLegacyParent do
+        use Ash.Resource,
+          domain: Xitdb.Ash.MutatorTest.BulkDomain,
+          data_layer: Xitdb.Ash.DataLayer
+
+        xitdb do
+          store(BulkStore)
+          collection(:bulk_legacy_parents)
+        end
+
+        multitenancy do
+          strategy(:context)
+        end
+
+        attributes do
+          attribute(:id, :integer,
+            primary_key?: true,
+            allow_nil?: false,
+            generated?: true,
+            writable?: true,
+            public?: true
+          )
+
+          attribute(:name, :string, allow_nil?: false, public?: true)
+        end
+
+        actions do
+          defaults([:read, :destroy])
+
+          create :create do
+            primary?(true)
+            accept([:id, :name])
+          end
+        end
+      end
+
+      defmodule BulkLegacyOne do
+        use Ash.Resource,
+          domain: Xitdb.Ash.MutatorTest.BulkDomain,
+          data_layer: Xitdb.Ash.DataLayer
+
+        xitdb do
+          store(BulkStore)
+          collection(:bulk_legacy_ones)
+
+          nested_in(:bulk_legacy_parents,
+            foreign_key: :parent_id,
+            path: :cfg,
+            cardinality: :one
+          )
+        end
+
+        multitenancy do
+          strategy(:context)
+        end
+
+        attributes do
+          attribute(:id, :integer,
+            primary_key?: true,
+            allow_nil?: false,
+            generated?: true,
+            writable?: true,
+            public?: true
+          )
+
+          attribute(:parent_id, :integer, allow_nil?: false, public?: true)
+          attribute(:code, :string, allow_nil?: false, public?: true)
+          attribute(:status, :atom, default: :active, public?: true)
+        end
+
+        identities do
+          identity :unique_active_code, [:code] do
+            where expr(status == :active)
+          end
+        end
+
+        actions do
+          defaults([:read, :destroy])
+
+          create :create do
+            primary?(true)
+            accept([:id, :parent_id, :code, :status])
+          end
+        end
+      end
+
       defmodule BulkDomain do
         use Ash.Domain, validate_config_inclusion?: false
 
@@ -2268,6 +2354,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           resource(BulkCompressedDoc)
           resource(BulkNestedOne)
           resource(BulkRowGroupDoc)
+          resource(BulkLegacyParent)
+          resource(BulkLegacyOne)
         end
       end
 
@@ -3170,7 +3258,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
         assert c1.tag == "old-nested-tag"
 
-        # Re-upsert existing nested child with new indexed :tag
+        # Re-upsert existing nested child updating ONLY :tag; existing :label MUST be preserved (kills L1262)
         %Ash.BulkResult{status: :success, records: [c1_updated]} =
           Ash.bulk_create!(
             [
@@ -3179,7 +3267,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                 parent_id: parent.id,
                 code: "nc-1",
                 tag: "new-nested-tag",
-                label: "Updated Label"
+                label: "SHOULD-NOT-OVERWRITE"
               }
             ],
             BulkChild,
@@ -3187,18 +3275,19 @@ if Code.ensure_loaded?(Ash.DataLayer) do
             domain: BulkDomain,
             upsert?: true,
             upsert_identity: :unique_code,
-            upsert_fields: [:tag, :label],
+            upsert_fields: [:tag],
             return_records?: true
           )
 
         assert c1_updated.tag == "new-nested-tag"
+        assert c1_updated.label == "Original Label"
 
         assert [] ==
                  BulkChild
                  |> Ash.Query.filter(tag == "old-nested-tag")
                  |> Ash.read!(domain: BulkDomain)
 
-        assert [%{id: 9001, tag: "new-nested-tag", label: "Updated Label"}] =
+        assert [%{id: 9001, tag: "new-nested-tag", label: "Original Label"}] =
                  BulkChild
                  |> Ash.Query.filter(tag == "new-nested-tag")
                  |> Ash.read!(domain: BulkDomain)
@@ -3229,6 +3318,91 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
         assert Ash.Resource.get_metadata(r1, :tenant) == "rg_fallback"
         assert Ash.Resource.get_metadata(r2, :tenant) == "rg_explicit"
+      end
+
+      test "legacy cardinality: :one bulk_create exercises fallback_tenant and partial where: intra-batch identities (kills L1908, L3557, L3577, L3683)" do
+        p_fb_1 =
+          Ash.create!(BulkLegacyParent, %{id: 1, name: "FB1"},
+            domain: BulkDomain,
+            tenant: "leg_fb"
+          )
+
+        p_fb_2 =
+          Ash.create!(BulkLegacyParent, %{id: 2, name: "FB2"},
+            domain: BulkDomain,
+            tenant: "leg_fb"
+          )
+
+        p_exp =
+          Ash.create!(BulkLegacyParent, %{id: 3, name: "EXP"},
+            domain: BulkDomain,
+            tenant: "leg_exp"
+          )
+
+        cs1 =
+          Ash.Changeset.for_create(BulkLegacyOne, :create, %{
+            parent_id: p_fb_1.id,
+            code: "dup-arch",
+            status: :archived
+          })
+
+        cs2 =
+          Ash.Changeset.for_create(BulkLegacyOne, :create, %{
+            parent_id: p_fb_2.id,
+            code: "dup-arch",
+            status: :archived
+          })
+
+        cs3 =
+          BulkLegacyOne
+          |> Ash.Changeset.for_create(:create, %{
+            parent_id: p_exp.id,
+            code: "dup-arch",
+            status: :active
+          })
+          |> Ash.Changeset.set_tenant("leg_exp")
+
+        # cs1 & cs2 fall back to "leg_fb" AND share code "dup-arch" because status == :archived does not match partial where:
+        # cs3 keeps its explicit "leg_exp" tenant
+        assert {:ok, [r1, r2, r3]} =
+                 Xitdb.Ash.Mutator.bulk_create(BulkLegacyOne, [cs1, cs2, cs3],
+                   tenant: "leg_fb",
+                   return_records?: true
+                 )
+
+        assert Ash.Resource.get_metadata(r1, :tenant) == "leg_fb"
+        assert Ash.Resource.get_metadata(r2, :tenant) == "leg_fb"
+        assert Ash.Resource.get_metadata(r3, :tenant) == "leg_exp"
+
+        # Two :active records with same code in the same legacy batch fail intra-batch identity tracking
+        p_fb_3 =
+          Ash.create!(BulkLegacyParent, %{id: 4, name: "FB3"},
+            domain: BulkDomain,
+            tenant: "leg_fb"
+          )
+
+        p_fb_4 =
+          Ash.create!(BulkLegacyParent, %{id: 5, name: "FB4"},
+            domain: BulkDomain,
+            tenant: "leg_fb"
+          )
+
+        dup1 =
+          Ash.Changeset.for_create(BulkLegacyOne, :create, %{
+            parent_id: p_fb_3.id,
+            code: "dup-act",
+            status: :active
+          })
+
+        dup2 =
+          Ash.Changeset.for_create(BulkLegacyOne, :create, %{
+            parent_id: p_fb_4.id,
+            code: "dup-act",
+            status: :active
+          })
+
+        assert {:error, %Ash.Error.Changes.InvalidChanges{fields: [:code]}} =
+                 Xitdb.Ash.Mutator.bulk_create(BulkLegacyOne, [dup1, dup2], tenant: "leg_fb")
       end
     end
   end

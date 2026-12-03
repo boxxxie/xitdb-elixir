@@ -42,6 +42,17 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
+    defmodule MemberSelectOnlyCalc do
+      use Ash.Resource.Calculation
+
+      def select(_query, _opts, _context), do: [:name]
+
+      @impl true
+      def calculate(records, _opts, _context) do
+        Enum.map(records, fn record -> "member:" <> record.name end)
+      end
+    end
+
     defmodule Tag do
       use Ash.Resource,
         domain: Xitdb.Ash.QueryTest.Domain,
@@ -235,6 +246,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
       calculations do
         calculate(:bonus, :integer, MemberBonusCalc)
+        calculate(:name_tag, :string, MemberSelectOnlyCalc)
 
         calculate(
           :tier_score,
@@ -2127,6 +2139,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           end
         end
 
+        _orgs = seed_orgs!()
         db = PrimaryStore.current_db()
 
         ext_exists = %Ash.Query.Exists{
@@ -2159,6 +2172,206 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                    Org,
                    nil_exists,
                    nil,
+                   Domain,
+                   %{}
+                 )
+
+        # Unrelated Xitdb resource (Org) MUST be resolved to a boolean literal (not left as %Exists{})
+        org_exists = %Ash.Query.Exists{
+          related?: false,
+          at_path: [],
+          resource: Org,
+          expr: Ash.Filter.parse!(Org, name: "Alpha Capital").expression
+        }
+
+        assert true ==
+                 Xitdb.Ash.Query.preresolve_unrelated_exists(
+                   db,
+                   Member,
+                   org_exists,
+                   nil,
+                   Domain,
+                   %{}
+                 )
+
+        org_miss = %Ash.Query.Exists{
+          related?: false,
+          at_path: [],
+          resource: Org,
+          expr: Ash.Filter.parse!(Org, name: "No Such Org").expression
+        }
+
+        assert false ==
+                 Xitdb.Ash.Query.preresolve_unrelated_exists(
+                   db,
+                   Member,
+                   org_miss,
+                   nil,
+                   Domain,
+                   %{}
+                 )
+      end
+
+      test "Stage 1 range tightening/contradiction on multi-record partition, flipped operators, full select, actor context, and aggregate defaults" do
+        [_o1, o2, o3, _o4] = seed_orgs!()
+        db = PrimaryStore.current_db()
+
+        # tier: :gold has BOTH o2 (score: 85) and o3 (score: 70), so score bounds must tighten candidate_count from 2 to 1
+        for {q, expected_id} <- [
+              {Ash.Query.filter(Org, tier == :gold and score >= 70 and score > 70), o2.id},
+              {Ash.Query.filter(Org, tier == :gold and score > 70 and score >= 70), o2.id},
+              {Ash.Query.filter(Org, tier == :gold and score >= 70 and score >= 85), o2.id},
+              {Ash.Query.filter(Org, tier == :gold and score >= 85 and score >= 70), o2.id},
+              {Ash.Query.filter(Org, tier == :gold and score <= 85 and score < 85), o3.id},
+              {Ash.Query.filter(Org, tier == :gold and score < 85 and score <= 85), o3.id},
+              {Ash.Query.filter(Org, tier == :gold and score <= 85 and score <= 70), o3.id},
+              {Ash.Query.filter(Org, tier == :gold and score <= 70 and score <= 85), o3.id},
+              # Flipped literal-left comparisons + MapSet literal IN
+              {Ash.Query.filter(Org, tier == :gold and 70 < score), o2.id},
+              {Ash.Query.filter(Org, tier == :gold and 85 > score), o3.id},
+              {Ash.Query.filter(Org, tier == :gold and score in ^MapSet.new([85, 999])), o2.id}
+            ] do
+          {:ok, dl_q} = Ash.Query.data_layer_query(q)
+
+          assert {:ok, [%{id: ^expected_id}], stats} =
+                   Xitdb.Ash.Query.execute_with_stats(db, dl_q, Org)
+
+          assert stats.narrowing_strategy == :secondary_index
+          assert stats.candidate_count == 1
+        end
+
+        # Boundary contradictions at equal bound with one exclusive must short-circuit to :empty
+        for empty_q <- [
+              Ash.Query.filter(Org, tier == :gold and score > 85 and score <= 85),
+              Ash.Query.filter(Org, tier == :gold and score >= 85 and score < 85),
+              Ash.Query.filter(Org, tier == :gold and score >= 90 and score <= 80),
+              Ash.Query.filter(Org, tier == :gold and score in [70, 85] and score in [95, 100])
+            ] do
+          {:ok, dl_q} = Ash.Query.data_layer_query(empty_q)
+          assert {:ok, [], stats} = Xitdb.Ash.Query.execute_with_stats(db, dl_q, Org)
+          assert stats.narrowing_strategy == :empty
+          assert stats.candidate_count == 0
+        end
+
+        # Inclusive equality at boundary MUST NOT be treated as a contradiction
+        {:ok, eq_range_dl} =
+          Org
+          |> Ash.Query.filter(tier == :gold and score >= 85 and score <= 85)
+          |> Ash.Query.data_layer_query()
+
+        assert {:ok, [%{id: 2}], %{narrowing_strategy: :secondary_index, candidate_count: 1}} =
+                 Xitdb.Ash.Query.execute_with_stats(db, eq_range_dl, Org)
+
+        # Out-of-i64 integer bound falls back gracefully rather than failing index encoding
+        big_i64 = 9_223_372_036_854_775_808
+
+        assert [1, 2, 3, 4] ==
+                 Org
+                 |> Ash.Query.filter(score < ^big_i64)
+                 |> Ash.Query.sort(id: :asc)
+                 |> Ash.read!()
+                 |> Enum.map(& &1.id)
+
+        # Selecting ALL attributes exercises to_mask == [] branch with no %Ash.NotLoaded{}
+        all_attrs = Org |> Ash.Resource.Info.attributes() |> Enum.map(& &1.name)
+
+        [first_org | _] =
+          Org
+          |> Ash.Query.select(all_attrs)
+          |> Ash.Query.sort(id: :asc)
+          |> Ash.read!(actor: %{role: :admin})
+
+        refute match?(%Ash.NotLoaded{}, first_org.secret_note)
+        assert first_org.secret_note == "classified-alpha"
+
+        # Aggregate execution on empty query result + list/first/min/max defaults
+        {:ok, list_agg} =
+          Ash.Query.Aggregate.new(Org, :names, :list,
+            field: :name,
+            default: ["none"]
+          )
+
+        {:ok, min_agg} = Ash.Query.Aggregate.new(Org, :min_s, :min, field: :score)
+        {:ok, max_agg} = Ash.Query.Aggregate.new(Org, :max_s, :max, field: :score)
+        {:ok, first_agg} = Ash.Query.Aggregate.new(Org, :first_note, :first, field: :secret_note)
+
+        {:ok, empty_dl} =
+          Org
+          |> Ash.Query.filter(name == "does-not-exist")
+          |> Ash.Query.data_layer_query()
+
+        assert {:ok, %{names: ["none"], min_s: nil, max_s: nil, first_note: nil}} =
+                 Xitdb.Ash.Query.execute_aggregates(
+                   db,
+                   empty_dl,
+                   [list_agg, min_agg, max_agg, first_agg],
+                   Org
+                 )
+
+        {:ok, all_dl} =
+          Org
+          |> Ash.Query.sort(id: :asc)
+          |> Ash.Query.data_layer_query()
+
+        assert {:ok, %{min_s: 40, max_s: 95, first_note: "classified-alpha"}} =
+                 Xitdb.Ash.Query.execute_aggregates(
+                   db,
+                   all_dl,
+                   [min_agg, max_agg, first_agg],
+                   Org
+                 )
+
+        # Calculation module with select/3 forces :name hydration inside Stage 4 filter eval even when select omits :name (kills L1248/1252/1268)
+        [o1 | _] = [hd(seed_orgs!())]
+        seed!(PrimaryStore, Member, id: 101, org_id: o1.id, name: "SelOnly", score: 10)
+
+        assert [%{id: 101}] =
+                 Member
+                 |> Ash.Query.filter(id == 101 and name_tag == "member:SelOnly")
+                 |> Ash.Query.select([:id])
+                 |> Ash.read!()
+
+        # Non-local relationship ref on LHS of `<` must NOT be misparsed by Stage 1 extract_predicate (kills L801)
+        assert [%{id: 101}] =
+                 Member
+                 |> Ash.Query.filter(org.score < 100 and name == "SelOnly")
+                 |> Ash.read!()
+
+        assert [%{bonus: 60}] =
+                 Member
+                 |> Ash.Query.filter(id == 101)
+                 |> Ash.Query.select([:id])
+                 |> Ash.Query.load(:bonus)
+                 |> Ash.read!()
+
+        # Context-multitenant unrelated exists respects query tenant (kills L1674/L1677)
+        seed!(PrimaryStore, ContextTenantNote, [id: 1, code: "n1", body: "t1-body"], "t1")
+        seed!(PrimaryStore, ContextTenantNote, [id: 2, code: "n2", body: "t2-body"], "t2")
+        db_notes = PrimaryStore.current_db()
+
+        note_exists = %Ash.Query.Exists{
+          related?: false,
+          at_path: [],
+          resource: ContextTenantNote,
+          expr: Ash.Filter.parse!(ContextTenantNote, code: "n1").expression
+        }
+
+        assert true ==
+                 Xitdb.Ash.Query.preresolve_unrelated_exists(
+                   db_notes,
+                   Org,
+                   note_exists,
+                   "t1",
+                   Domain,
+                   %{}
+                 )
+
+        assert false ==
+                 Xitdb.Ash.Query.preresolve_unrelated_exists(
+                   db_notes,
+                   Org,
+                   note_exists,
+                   "t2",
                    Domain,
                    %{}
                  )

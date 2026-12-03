@@ -445,6 +445,155 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         )
 
       assert err_res.status == :error
+
+      # track_batch_identities: partial identity `where status == :active` allows duplicate :archived in same batch (kills L3557)
+      archived_ok =
+        Ash.bulk_create!(
+          [
+            %{code: "dup-arch", category: "bulk", priority: 1, status: :archived},
+            %{code: "dup-arch", category: "bulk", priority: 2, status: :archived}
+          ],
+          Item,
+          :create,
+          domain: Domain,
+          return_records?: true
+        )
+
+      assert length(archived_ok.records) == 2
+
+      # Same-batch active duplicate fails with Invalid error citing :code (kills L3577)
+      dup_active =
+        Ash.bulk_create(
+          [
+            %{code: "dup-act", category: "bulk", priority: 1, status: :active},
+            %{code: "dup-act", category: "bulk", priority: 2, status: :active}
+          ],
+          Item,
+          :create,
+          domain: Domain
+        )
+
+      assert dup_active.status == :error
+    end
+
+    test "upsert key matching (identity keys, arbitrary keys, nil-key guard), Sequences.plan_pk boundary, and update_query return_records?/tenant" do
+      # Seed an item with unique label and one with nil label
+      labeled =
+        Item
+        |> Ash.Changeset.for_create(:create, %{
+          code: "u1",
+          category: "up",
+          priority: 10,
+          status: :active,
+          label: "lbl-1"
+        })
+        |> Ash.create!(domain: Domain)
+
+      nil_labeled =
+        Item
+        |> Ash.Changeset.for_create(:create, %{
+          code: "u2",
+          category: "up",
+          priority: 20,
+          status: :archived,
+          label: nil
+        })
+        |> Ash.create!(domain: Domain)
+
+      # 1. Upsert with identity=nil and keys=[:code] matches identity :unique_active_code (kills L3603/L3605)
+      cs_code =
+        Item
+        |> Ash.Changeset.for_create(:upsert_by_code, %{
+          code: "u1",
+          category: "up",
+          priority: 99,
+          status: :active,
+          label: "lbl-updated"
+        })
+
+      {:ok, up_code} = Mutator.upsert(Item, cs_code, [:code], nil)
+      assert up_code.id == labeled.id
+      assert up_code.priority == 99
+      assert up_code.label == "lbl-updated"
+
+      # 2. Upsert with arbitrary non-identity keys=[:label] matches non-nil label (kills L3614)
+      cs_lbl =
+        Item
+        |> Ash.Changeset.for_create(:create, %{
+          code: "u1-newcode",
+          category: "up",
+          priority: 77,
+          status: :archived,
+          label: "lbl-updated"
+        })
+
+      {:ok, up_lbl} = Mutator.upsert(Item, cs_lbl, [:label], nil)
+      assert up_lbl.id == labeled.id
+      assert up_lbl.priority == 77
+
+      # 3. Upsert with arbitrary keys=[:label] when label is nil MUST NOT match existing nil-labeled record (kills L3656)
+      cs_nil_lbl =
+        Item
+        |> Ash.Changeset.for_create(:create, %{
+          code: "u3-nil",
+          category: "up",
+          priority: 30,
+          status: :archived,
+          label: nil
+        })
+
+      {:ok, created_nil} = Mutator.upsert(Item, cs_nil_lbl, [:label], nil)
+      assert created_nil.id != nil_labeled.id
+
+      # 4. Sequences.plan_pk high-water mark boundary: current_val == prev returns no sequence ops (kills L4447 > to >=)
+      cursor_root =
+        case HardeningStore.current_db() do
+          %Xitdb.Cursor{} = c -> c
+          %Xitdb{} = h -> Xitdb.db(h)
+        end
+
+      col = Xitdb.Ash.Codec.scoped_collection(Item, nil)
+
+      assert {:ok, %{id: 50}, [], %{^col => 50}} =
+               Mutator.Sequences.plan_pk(cursor_root, Item, %{id: 50}, nil, %{col => 50})
+
+      assert {:ok, %{id: 51}, ops_51, %{^col => 51}} =
+               Mutator.Sequences.plan_pk(cursor_root, Item, %{id: 50 + 1}, nil, %{col => 50})
+
+      assert ops_51 != []
+
+      assert_raise FunctionClauseError, fn ->
+        apply(Mutator.Sequences, :plan_pk, [cursor_root, Item, :not_a_map, nil, %{}])
+      end
+
+      # 5. Mutator.update_query return_records?: false -> :ok vs return_records?: true -> {:ok, list} + telemetry (kills L122/L139)
+      handler_id = {__MODULE__, make_ref()}
+      parent = self()
+
+      :telemetry.attach(
+        handler_id,
+        [:xitdb, :ash, :mutation, :stop],
+        fn _event, meas, meta, _ -> send(parent, {:mut_tel, meta.action, meas.record_count}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      {:ok, q_upd} =
+        Item
+        |> Ash.Query.filter(category == "up")
+        |> Ash.Query.data_layer_query()
+
+      cs_upd =
+        Ash.Changeset.for_update(hd(Ash.read!(Item, domain: Domain)), :update, %{priority: 55})
+
+      # Look up action :update or fall back? No, :update is primary on Item
+      assert :ok = Mutator.update_query(q_upd, cs_upd, Item, %{return_records?: false})
+      assert_received {:mut_tel, :update_query, 3}
+
+      assert {:ok, recs} = Mutator.update_query(q_upd, cs_upd, Item, %{return_records?: true})
+      assert length(recs) == 3
+      assert Enum.all?(recs, &(&1.priority == 55))
     end
   end
 end

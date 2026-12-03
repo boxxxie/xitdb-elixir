@@ -1046,6 +1046,37 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         {:ok, db} = Indexer.put_record(db, NestedBanner, b2, %{b2 | event_id: 1002})
         assert Xitdb.select!(db, ".nested_events.1001.banner") == nil
         assert Xitdb.select!(db, ".nested_events.1002.banner.id") == 2002
+
+        # IndexStorage.set_has_member_outside? boundaries (cnt < excluded_count, cnt == excluded_count, cnt > excluded_count)
+        {:ok, db} =
+          Xitdb.transact(db, %{
+            "set_one" => Xitdb.counted_set(["a"]),
+            "set_two" => Xitdb.counted_set(["a", "b"])
+          })
+
+        snap = Xitdb.db(db)
+        set1_cur = snap["set_one"]
+        set2_cur = snap["set_two"]
+
+        refute Xitdb.Ash.Indexer.Storage.set_has_member_outside?(
+                 set1_cur,
+                 MapSet.new(["a", "b"])
+               )
+
+        assert Xitdb.Ash.Indexer.Storage.set_has_member_outside?(
+                 set1_cur,
+                 MapSet.new(["z"])
+               )
+
+        assert Xitdb.Ash.Indexer.Storage.set_has_member_outside?(
+                 set2_cur,
+                 MapSet.new(["a"])
+               )
+
+        refute Xitdb.Ash.Indexer.Storage.set_has_member_outside?(
+                 set2_cur,
+                 MapSet.new(["a", "b"])
+               )
       end
     end
   end
