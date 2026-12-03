@@ -229,4 +229,43 @@ defmodule Xitdb.HardeningTest do
     {:ok, meta} = Xitdb.tx_meta(db)
     assert meta["count"] == 42
   end
+
+  test "select!/3 moment pinning at moment 0, at_moment root selector, and guard rejections" do
+    {:ok, db} = Xitdb.open(backend: :memory)
+    {:ok, db} = Xitdb.transact(db, %{"k" => "v0", "nested" => %{"a" => 1}})
+    {:ok, db} = Xitdb.transact(db, %{"k" => "v1", "nested" => %{"a" => 2}})
+    on_exit(fn -> Xitdb.close(db) end)
+
+    # Explicit @-1 selects latest moment even from a pinned snapshot; .k and @0.k read moment 0
+    snap0 = Xitdb.as_of(db, 0)
+    assert Xitdb.select!(snap0, ".k") == "v0"
+    assert Xitdb.select!(snap0, "@-1.k") == "v1"
+    assert Xitdb.select!(snap0, "@0.k") == "v0"
+    assert Xitdb.select!(snap0, [{:at_moment, -1}, {:hash_map, "k"}]) == "v1"
+    assert Xitdb.select!(snap0, [{:at_moment, 0}, {:hash_map, "k"}]) == "v0"
+
+    # [{:at_moment, 0}] is a root selector
+    at0_root = Xitdb.select!(db, [{:at_moment, 0}])
+    assert %Cursor{root: true, moment: 0} = at0_root
+    assert Xitdb.select!(at0_root, ".k") == "v0"
+
+    # select! and pull guard rejections (bad selector or bad opts)
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select!, [db, :bad_selector, []]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select!, [db, ".k", :bad_opts]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select!, [snap0, :bad_selector, []]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select!, [snap0, ".k", :bad_opts]) end
+
+    assert_raise FunctionClauseError, fn ->
+      apply(Xitdb, :select!, [Xitdb.db(db), :bad_selector, []])
+    end
+
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :pull, [snap0, ["k"], :bad_opts]) end
+
+    # Wildcard + nested pull on pinned moment 0 vs unpinned moment -1
+    assert {:ok, %{"k" => "v0", "nested" => %{"a" => 1}}} =
+             Xitdb.pull(snap0, ["*", {"nested", ["a"]}])
+
+    assert {:ok, %{"k" => "v1", "nested" => %{"a" => 2}}} =
+             Xitdb.pull(Xitdb.db(db), ["*", {"nested", ["a"]}])
+  end
 end

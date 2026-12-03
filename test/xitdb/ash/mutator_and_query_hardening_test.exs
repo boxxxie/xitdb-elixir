@@ -297,5 +297,154 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       assert {:ok, [true]} == DataLayer.calculate(Item, [expr(priority == 10)], %{record: first})
       assert {:ok, [false]} == DataLayer.calculate(Item, [expr(priority == 20)], %{record: first})
     end
+
+    test "indexed range tightening (inclusive vs exclusive), contradictions, MapSet IN, and bulk_create with existing collection" do
+      for {code, prio, status} <- [
+            {"r1", 10, :active},
+            {"r2", 20, :active},
+            {"r3", 30, :active},
+            {"r4", 40, :archived}
+          ] do
+        Item
+        |> Ash.Changeset.for_create(:create, %{
+          code: code,
+          category: "rng",
+          priority: prio,
+          status: status
+        })
+        |> Ash.create!(domain: Domain)
+      end
+
+      # tighter_min & tighter_max: both orders of inclusive vs exclusive at same boundary
+      assert [20, 30, 40] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority >= 10 and priority > 10)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [20, 30, 40] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority > 10 and priority >= 10)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [10, 20] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority <= 30 and priority < 30)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [10, 20] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority < 30 and priority <= 30)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      # Tighter numeric bound overrides looser bound in both orders
+      assert [30, 40] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority >= 10 and priority >= 30)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [30, 40] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority >= 30 and priority >= 10)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [10, 20] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority <= 40 and priority <= 20)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [10, 20] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority <= 20 and priority <= 40)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      # range_contradiction? vs inclusive point equality
+      assert [20] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority >= 20 and priority <= 20)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority > 20 and priority <= 20)
+               |> Ash.read!(domain: Domain)
+
+      assert [] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority >= 20 and priority < 20)
+               |> Ash.read!(domain: Domain)
+
+      assert [] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority >= 30 and priority <= 20)
+               |> Ash.read!(domain: Domain)
+
+      # merge_eq intersection & MapSet literal IN
+      assert [] ==
+               Item
+               |> Ash.Query.filter(
+                 category == "rng" and priority in [10, 20] and priority in [30, 40]
+               )
+               |> Ash.read!(domain: Domain)
+
+      assert [20] ==
+               Item
+               |> Ash.Query.filter(
+                 category == "rng" and priority in [10, 20] and priority in [20, 30]
+               )
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      set_filter = MapSet.new([10, 30])
+
+      assert [10, 30] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority in ^set_filter)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      # Bulk create into existing collection with identity index & duplicate conflict check
+      res =
+        Ash.bulk_create!(
+          [
+            %{code: "b1", category: "bulk", priority: 1, status: :active},
+            %{code: "b2", category: "bulk", priority: 2, status: :archived}
+          ],
+          Item,
+          :create,
+          domain: Domain,
+          return_records?: true
+        )
+
+      assert length(res.records) == 2
+
+      # Bulk create colliding with existing active identity raises/returns error
+      err_res =
+        Ash.bulk_create(
+          [%{code: "b1", category: "bulk", priority: 3, status: :active}],
+          Item,
+          :create,
+          domain: Domain
+        )
+
+      assert err_res.status == :error
+    end
   end
 end
