@@ -1013,5 +1013,106 @@ defmodule Xitdb.Ash.SearchTest do
 
       assert Search.ids(SearchProfile, "readd", db: db) == ["readd_1"]
     end
+
+    test "tx_mode deleted search visibility, moment-0 cursor rebase, read_docs_from_cursor variants, postings retention, and 128-doc bulk boundary",
+         %{db: db} do
+      p_keep = %SearchProfile{
+        id: "k1",
+        full_name: "Shared Alpha",
+        headline: "Partner",
+        organization_id: nil
+      }
+
+      p_del = %SearchProfile{
+        id: "d1",
+        full_name: "Shared Beta",
+        headline: "Director",
+        organization_id: nil
+      }
+
+      # Moment 1: k1; Moment 2: marker & arr; Moment 3: d1
+      db = Search.index_record(db, SearchProfile, p_keep)
+      {:ok, db} = Xitdb.transact_ops(db, [{:put, ".marker", "m1"}, {:put, ".arr", [1, 2]}])
+      db = Search.index_record(db, SearchProfile, p_del)
+
+      # 1. Remove d1 INSIDE tx_mode and assert exact-term Search sees deletion before commit AND retains "shared" for k1 (kills L1686/1693/1701/2151/2213/2271)
+      {:ok, db_after_del} =
+        Xitdb.transact(db, fn tx ->
+          tx = Search.remove_record(tx, SearchProfile, "d1")
+          assert Search.ids(SearchProfile, "beta", db: tx, prefix?: false) == []
+          assert Search.ids(SearchProfile, "alpha", db: tx, prefix?: false) == ["k1"]
+          tx
+        end)
+
+      assert Search.ids(SearchProfile, "shared", db: db_after_del) == ["k1"]
+      assert Search.ids(SearchProfile, "beta", db: db_after_del) == []
+
+      # 2. read_docs_from_cursor across nil, empty, scalar cursor, plain map, and tx_mode cursor (kills L1525/1530/1553/1568/1601)
+      assert Search.Storage.read_docs_from_cursor(nil, ["k1"]) == %{}
+      assert Search.Storage.read_docs_from_cursor(Xitdb.db(db_after_del), []) == %{}
+
+      assert Search.Storage.read_docs_from_cursor(
+               Xitdb.select!(db_after_del, ".arr"),
+               ["k1"]
+             ) == %{}
+
+      assert %{
+               "m1" => %{len: 4, terms: %{"alpha" => 1}}
+             } =
+               Search.Storage.read_docs_from_cursor(
+                 %{"m1" => %{"len" => 4, "terms" => %{"alpha" => 1}}},
+                 ["m1", "missing"]
+               )
+
+      {:ok, _} =
+        Xitdb.transact(db_after_del, fn tx ->
+          docs_map =
+            Search.Storage.read_docs_from_cursor(
+              tx["idx"]["search"]["search_profiles"]["docs"],
+              ["k1"]
+            )
+
+          assert %{len: len, terms: %{"alpha" => _}} = docs_map["k1"]
+          assert len > 0
+          tx
+        end)
+
+      # 3. Bulk plan_bulk_index_ops at exact 128-doc threshold (kills L1343/1345)
+      many_docs =
+        for i <- 1..128 do
+          {"search_profiles", "bulk_#{i}",
+           %SearchProfile{
+             id: "bulk_#{i}",
+             full_name: "Bulk Person #{i}",
+             headline: "Analyst",
+             organization_id: nil
+           }, false}
+        end
+
+      ops_128 =
+        Search.plan_bulk_index_ops(
+          Xitdb.db(db_after_del),
+          Xitdb.Ash.Info.search_fields(SearchProfile),
+          many_docs,
+          parallel: :auto
+        )
+
+      {:ok, bulk_db} = Xitdb.transact_ops(db_after_del, ops_128)
+      assert length(Search.ids(SearchProfile, "bulk", db: bulk_db, limit: 200)) == 128
+
+      # 4. Index onto an as_of(0) cursor (moment == 0 >= 0) branches from moment 0 without pulling in moment 1+ writes (kills L1989)
+      snap0 = Xitdb.as_of(bulk_db, 0)
+
+      p_branch = %SearchProfile{
+        id: "b1",
+        full_name: "Branched Gamma",
+        headline: "VP",
+        organization_id: nil
+      }
+
+      branched_cur = Search.index_record(snap0, SearchProfile, p_branch)
+      assert Search.ids(SearchProfile, "gamma", db: branched_cur) == ["b1"]
+      assert Xitdb.select!(branched_cur, ".marker") == nil
+    end
   end
 end

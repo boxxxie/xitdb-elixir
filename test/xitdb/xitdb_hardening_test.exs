@@ -268,4 +268,62 @@ defmodule Xitdb.HardeningTest do
     assert {:ok, %{"k" => "v1", "nested" => %{"a" => 2}}} =
              Xitdb.pull(Xitdb.db(db), ["*", {"nested", ["a"]}])
   end
+
+  test "select/3 guards across handles, empty cursor guards, base_moment < -1 / == 0, and empty meta" do
+    empty_db = Xitdb.open!(backend: :memory)
+    on_exit(fn -> Xitdb.close(empty_db) end)
+    empty_snap = Xitdb.db(empty_db)
+
+    # Empty :none cursor select & select! guard checks (kills L1052, L1199)
+    assert {:ok, ^empty_snap} = Xitdb.select(empty_snap, [])
+    assert {:ok, nil} = Xitdb.select(empty_snap, ".missing")
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select, [empty_snap, :bad, []]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select, [empty_snap, ".a", :bad]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select!, [empty_snap, :bad, []]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select!, [empty_snap, ".a", :bad]) end
+
+    # Non-empty db guards on select, transact, fork (kills L600, L766, L908, L1047, L1057)
+    payload = String.duplicate("compressible base_moment payload ", 15)
+
+    {:ok, db} =
+      Xitdb.transact(
+        empty_db,
+        %{"c" => {:compressed, payload, min_bytes: 0}, "a" => %{"x" => 1}},
+        meta: %{}
+      )
+
+    {:ok, db} =
+      Xitdb.transact(db, %{"c2" => {:compressed, payload, min_bytes: 0}}, base_moment: 0)
+
+    assert Xitdb.select!(db, ".c2") == payload
+
+    # base_moment: -2 (strictly < -1) inside fun transaction pins prior moment
+    {:ok, db} =
+      Xitdb.transact(
+        db,
+        fn root ->
+          assert root["c2"] == nil
+          put_in(root["branched"], true)
+        end,
+        base_moment: -2
+      )
+
+    assert Xitdb.select!(db, ".branched") == true
+    assert Xitdb.select!(db, ".c2") == nil
+
+    snap1 = Xitdb.as_of(db, 1)
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select, [db, :bad, []]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select, [db, ".a", :bad]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select, [snap1, :bad, []]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select, [snap1, ".a", :bad]) end
+    assert {:error, _} = apply(Xitdb, :transact_ops, [db, [], :bad_opts])
+
+    assert_raise FunctionClauseError, fn ->
+      apply(Xitdb, :with_tx_context, [:bad, fn -> :ok end])
+    end
+
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :with_tx_context, [%{}, :not_fun]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :fork, [db, :bad_src, ".b"]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :fork, [db, ".a", :bad_dst]) end
+  end
 end

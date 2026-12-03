@@ -2375,6 +2375,26 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                    Domain,
                    %{}
                  )
+
+        # Attribute multitenancy with restricted select([:id]) still hydrates tenant_attr for tenant isolation (kills L1062)
+        seed!(PrimaryStore, AttrTenantItem, id: 1, org_id: 1, code: "a1", label: "one")
+        seed!(PrimaryStore, AttrTenantItem, id: 2, org_id: 2, code: "a2", label: "two")
+
+        assert [%{id: 1}] =
+                 AttrTenantItem
+                 |> Ash.Query.select([:id])
+                 |> Ash.read!(tenant: 1)
+
+        # Restricted select([:id]) with aggregate in filter forces :all hydration so aggregate works (kills L1078)
+        assert [%{id: ^o1_id}] =
+                 (
+                   o1_id = o1.id
+
+                   Org
+                   |> Ash.Query.select([:id])
+                   |> Ash.Query.filter(id == ^o1_id and members_count >= 1)
+                   |> Ash.read!()
+                 )
       end
     end
   end
