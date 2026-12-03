@@ -420,6 +420,11 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           upsert_identity(:unique_slug)
           upsert_fields([:body, :tag])
         end
+
+        update :update do
+          primary?(true)
+          accept([:body, :tag])
+        end
       end
     end
 
@@ -3199,6 +3204,17 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         reloaded = Ash.get!(ContextTenantDoc, existing.id, domain: Domain, tenant: "t_pre")
         assert reloaded.body == "new-body"
         assert reloaded.tag == "new-tag"
+
+        # update_query with query.tenant set and changeset.tenant nil resolves tenant cleanly (kills L123)
+        upd_q = %Xitdb.Ash.Query{resource: ContextTenantDoc, domain: Domain, tenant: "t_pre"}
+        upd_cs = Ash.Changeset.for_update(reloaded, :update, %{body: "query-tenant-body"})
+
+        assert {:ok, [upd_rec]} =
+                 Xitdb.Ash.Mutator.update_query(upd_q, upd_cs, ContextTenantDoc,
+                   return_records?: true
+                 )
+
+        assert upd_rec.body == "query-tenant-body"
 
         assert Ash.read!(ContextTenantDoc, domain: Domain, tenant: "t_pre")
                |> Enum.filter(&(&1.tag == "old-tag")) == []

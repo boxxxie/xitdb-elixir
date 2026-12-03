@@ -309,7 +309,7 @@ defmodule Xitdb.CompressionBoundariesTest do
     below_intern = String.duplicate("a", 50)
     at_intern = String.duplicate("a", 51)
 
-    assert {{:tagged, _, _}, [], _} =
+    assert {{:tagged, "cz", _}, [], _} =
              Compression.compress_for_write(nil, below_intern,
                codec: :zlib,
                intern_above: 0,
@@ -325,7 +325,7 @@ defmodule Xitdb.CompressionBoundariesTest do
                min_savings: 16
              )
 
-    assert {{:tagged, _, _}, [], _} =
+    assert {{:tagged, "cz", _}, [], _} =
              Compression.compress_for_write(nil, below_intern,
                codec: :zlib,
                intern: true,

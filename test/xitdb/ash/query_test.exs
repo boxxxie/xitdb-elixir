@@ -2213,7 +2213,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
 
       test "Stage 1 range tightening/contradiction on multi-record partition, flipped operators, full select, actor context, and aggregate defaults" do
-        [_o1, o2, o3, _o4] = seed_orgs!()
+        [o1, o2, o3, _o4] = seed_orgs!()
         db = PrimaryStore.current_db()
 
         # tier: :gold has BOTH o2 (score: 85) and o3 (score: 70), so score bounds must tighten candidate_count from 2 to 1
@@ -2322,7 +2322,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                  )
 
         # Calculation module with select/3 forces :name hydration inside Stage 4 filter eval even when select omits :name (kills L1248/1252/1268)
-        [o1 | _] = [hd(seed_orgs!())]
         seed!(PrimaryStore, Member, id: 101, org_id: o1.id, name: "SelOnly", score: 10)
 
         assert [%{id: 101}] =
@@ -2386,15 +2385,13 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                  |> Ash.read!(tenant: 1)
 
         # Restricted select([:id]) with aggregate in filter forces :all hydration so aggregate works (kills L1078)
-        assert [%{id: ^o1_id}] =
-                 (
-                   o1_id = o1.id
+        o1_id = o1.id
 
-                   Org
-                   |> Ash.Query.select([:id])
-                   |> Ash.Query.filter(id == ^o1_id and members_count >= 1)
-                   |> Ash.read!()
-                 )
+        assert [%{id: ^o1_id}] =
+                 Org
+                 |> Ash.Query.select([:id])
+                 |> Ash.Query.filter(id == ^o1_id and members_count >= 1)
+                 |> Ash.read!()
       end
     end
   end

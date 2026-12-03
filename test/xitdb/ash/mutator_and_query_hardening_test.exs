@@ -470,13 +470,19 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           ],
           Item,
           :create,
-          domain: Domain
+          domain: Domain,
+          return_errors?: true
         )
 
       assert dup_active.status == :error
+
+      assert Enum.any?(dup_active.errors, fn err ->
+               :code in Map.get(err, :fields, []) or
+                 Enum.any?(Map.get(err, :errors, []), &(:code in Map.get(&1, :fields, [])))
+             end)
     end
 
-    test "upsert key matching (identity keys, arbitrary keys, nil-key guard), Sequences.plan_pk boundary, and update_query return_records?/tenant" do
+    test "upsert key matching (identity keys, arbitrary keys, nil-key guard), Sequences.plan_pk boundary, and update_query return_records?" do
       # Seed an item with unique label and one with nil label
       labeled =
         Item
@@ -584,16 +590,24 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         |> Ash.Query.filter(category == "up")
         |> Ash.Query.data_layer_query()
 
-      cs_upd =
+      cs_upd_1 =
         Ash.Changeset.for_update(hd(Ash.read!(Item, domain: Domain)), :update, %{priority: 55})
 
-      # Look up action :update or fall back? No, :update is primary on Item
-      assert :ok = Mutator.update_query(q_upd, cs_upd, Item, %{return_records?: false})
+      assert :ok = Mutator.update_query(q_upd, cs_upd_1, Item, %{return_records?: false})
       assert_received {:mut_tel, :update_query, 3}
 
-      assert {:ok, recs} = Mutator.update_query(q_upd, cs_upd, Item, %{return_records?: true})
+      assert [55, 55, 55] ==
+               Item
+               |> Ash.Query.filter(category == "up")
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      cs_upd_2 =
+        Ash.Changeset.for_update(hd(Ash.read!(Item, domain: Domain)), :update, %{priority: 66})
+
+      assert {:ok, recs} = Mutator.update_query(q_upd, cs_upd_2, Item, %{return_records?: true})
       assert length(recs) == 3
-      assert Enum.all?(recs, &(&1.priority == 55))
+      assert Enum.all?(recs, &(&1.priority == 66))
     end
   end
 end
