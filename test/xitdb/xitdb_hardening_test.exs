@@ -1,7 +1,8 @@
 defmodule Xitdb.HardeningTest do
   use ExUnit.Case, async: true
 
-  alias Xitdb.{Cursor, Error}
+  alias Xitdb.Cursor
+  alias Xitdb.Error
 
   test "open/0 defaults, compact/1 memory vs file backend, and max_decompressed_bytes boundaries" do
     {:ok, db} = Xitdb.open(backend: :memory)

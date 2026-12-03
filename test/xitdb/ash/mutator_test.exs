@@ -4,7 +4,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
     require Ash.Query
 
-    alias Xitdb.Ash.{Indexer, Search, Store, TestSandbox}
+    alias Xitdb.Ash.Indexer
+    alias Xitdb.Ash.Search
+    alias Xitdb.Ash.Store
+    alias Xitdb.Ash.TestSandbox
 
     # --------------------------------------------------------------------------
     # Test Stores, Domain, Validations & Resources

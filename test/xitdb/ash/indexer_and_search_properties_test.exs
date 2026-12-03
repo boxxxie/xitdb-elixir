@@ -5,7 +5,9 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
     require Ash.Query
 
-    alias Xitdb.Ash.{Indexer, Search, Store}
+    alias Xitdb.Ash.Indexer
+    alias Xitdb.Ash.Search
+    alias Xitdb.Ash.Store
     alias Xitdb.Ash.Search.Storage, as: SearchStorage
     alias Xitdb.TestSupport.{AgendaSession, MdmDomain, MdmStore, Organization}
 

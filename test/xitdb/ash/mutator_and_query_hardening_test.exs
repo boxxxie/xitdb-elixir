@@ -5,7 +5,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     require Ash.Query
     import Ash.Expr
 
-    alias Xitdb.Ash.{DataLayer, Mutator, Store, TestSandbox}
+    alias Xitdb.Ash.DataLayer
+    alias Xitdb.Ash.Mutator
+    alias Xitdb.Ash.Store
+    alias Xitdb.Ash.TestSandbox
 
     defmodule HardeningStore do
       use Xitdb.Ash.Store

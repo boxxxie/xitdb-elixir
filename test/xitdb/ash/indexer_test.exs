@@ -3,7 +3,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     use ExUnit.Case, async: true
 
     alias Ash.Error.Changes.InvalidChanges
-    alias Xitdb.Ash.{Codec, Indexer, Info, Search}
+    alias Xitdb.Ash.Codec
+    alias Xitdb.Ash.Indexer
+    alias Xitdb.Ash.Info
+    alias Xitdb.Ash.Search
 
     defmodule DummyStore do
     end

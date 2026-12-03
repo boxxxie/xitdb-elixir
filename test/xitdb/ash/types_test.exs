@@ -4,8 +4,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
     require Ash.Query
 
-    alias Xitdb.Ash.{Store, TestSandbox}
-    alias Xitdb.Ash.Types.{FixedDecimal64, RangedUnit}
+    alias Xitdb.Ash.Store
+    alias Xitdb.Ash.TestSandbox
+    alias Xitdb.Ash.Types.FixedDecimal64
+    alias Xitdb.Ash.Types.RangedUnit
 
     defmodule TypesStore do
       use Xitdb.Ash.Store
