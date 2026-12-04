@@ -1377,32 +1377,28 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                missing_keys
              ) do
           {:ok, map} when is_map(map) ->
-            if map_size(map) == 0 do
-              []
-            else
-              Enum.reduce(missing_keys, [], fn key, acc ->
-                case Map.fetch(map, key) do
-                  {:ok, {:tagged, tag, _} = v} when tag in ["cz", "zs", "zd", "bp", "pg"] ->
-                    if is_nil(
-                         Xitdb.Cursor.unwrap_nif_value(
-                           existing_cur.db_ref,
-                           v,
-                           existing_cur.moment
-                         )
-                       ) do
-                      acc
-                    else
-                      [key | acc]
-                    end
-
-                  {:ok, v} when not is_nil(v) ->
-                    [key | acc]
-
-                  _ ->
+            Enum.reduce(missing_keys, [], fn key, acc ->
+              case Map.fetch(map, key) do
+                {:ok, {:tagged, tag, _} = v} when tag in ["cz", "zs", "zd", "bp", "pg"] ->
+                  if is_nil(
+                       Xitdb.Cursor.unwrap_nif_value(
+                         existing_cur.db_ref,
+                         v,
+                         existing_cur.moment
+                       )
+                     ) do
                     acc
-                end
-              end)
-            end
+                  else
+                    [key | acc]
+                  end
+
+                {:ok, v} when not is_nil(v) ->
+                  [key | acc]
+
+                _ ->
+                  acc
+              end
+            end)
 
           {:error, reason} ->
             raise Xitdb.Error, reason: reason

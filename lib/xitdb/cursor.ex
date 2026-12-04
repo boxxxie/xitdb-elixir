@@ -505,24 +505,20 @@ defmodule Xitdb.Cursor do
 
     case base_res do
       {:ok, base_cnt} ->
-        with_child_idx =
-          if map_size(cursor.staged_overrides) == 0 do
-            base_cnt
-          else
-            base_depth = length(cursor.path_steps)
+        base_depth = length(cursor.path_steps)
 
-            Enum.reduce(cursor.staged_overrides, base_cnt, fn {sel, _v}, acc ->
-              if sel != self_sel and selector_prefix?(sel, self_sel) do
-                case Enum.drop(parse_selector_steps_simple(sel), base_depth) do
-                  [{_kind, idx}] when is_integer(idx) and idx >= acc -> idx + 1
-                  [{_kind, idx} | _] when is_integer(idx) and idx >= acc -> idx + 1
-                  _ -> acc
-                end
-              else
-                acc
+        with_child_idx =
+          Enum.reduce(cursor.staged_overrides, base_cnt, fn {sel, _v}, acc ->
+            if sel != self_sel and selector_prefix?(sel, self_sel) do
+              case Enum.drop(parse_selector_steps_simple(sel), base_depth) do
+                [{_kind, idx}] when is_integer(idx) and idx >= acc -> idx + 1
+                [{_kind, idx} | _] when is_integer(idx) and idx >= acc -> idx + 1
+                _ -> acc
               end
-            end)
-          end
+            else
+              acc
+            end
+          end)
 
         final_cnt =
           case Map.fetch(cursor.staged_list_edits, self_sel) do
@@ -593,15 +589,11 @@ defmodule Xitdb.Cursor do
          %__MODULE__{staged_overrides: overrides} = cursor,
          child_steps
        ) do
-    if map_size(overrides) == 0 do
-      :error
-    else
-      selector = steps_to_override_key(child_steps)
+    selector = steps_to_override_key(child_steps)
 
-      case staged_descendant_tag(overrides, selector, child_steps) do
-        {:ok, desc_tag} -> {:ok, virtual_staged_cursor(cursor, child_steps, desc_tag)}
-        :none -> :error
-      end
+    case staged_descendant_tag(overrides, selector, child_steps) do
+      {:ok, desc_tag} -> {:ok, virtual_staged_cursor(cursor, child_steps, desc_tag)}
+      :none -> :error
     end
   end
 
@@ -1565,43 +1557,39 @@ defmodule Xitdb.Cursor do
         end
 
       with_forks =
-        if cursor.fork_aliases == [] do
-          seeded_base
-        else
-          cursor.fork_aliases
-          |> Enum.reverse()
-          |> Enum.reduce(seeded_base, fn {to_ov, _from_ov}, acc ->
-            if to_ov != base_sel and selector_prefix?(to_ov, base_sel) and
-                 not Map.has_key?(cursor.staged_overrides, to_ov) and
-                 not MapSet.member?(cursor.deleted_paths, to_ov) do
-              case resolve_fork_alias(cursor.fork_aliases, to_ov) do
-                {:ok, alias_sel} ->
-                  fork_val =
-                    case NIF.nif_select(cursor.db_ref, cursor.moment, alias_sel) do
-                      {:ok, nil} ->
-                        nil
+        cursor.fork_aliases
+        |> Enum.reverse()
+        |> Enum.reduce(seeded_base, fn {to_ov, _from_ov}, acc ->
+          if to_ov != base_sel and selector_prefix?(to_ov, base_sel) and
+               not Map.has_key?(cursor.staged_overrides, to_ov) and
+               not MapSet.member?(cursor.deleted_paths, to_ov) do
+            case resolve_fork_alias(cursor.fork_aliases, to_ov) do
+              {:ok, alias_sel} ->
+                fork_val =
+                  case NIF.nif_select(cursor.db_ref, cursor.moment, alias_sel) do
+                    {:ok, nil} ->
+                      nil
 
-                      {:ok, raw} ->
-                        case unwrap_nif_value(cursor.db_ref, raw, cursor.moment, []) do
-                          %__MODULE__{} = ac -> Xitdb.materialize(ac)
-                          scalar -> scalar
-                        end
+                    {:ok, raw} ->
+                      case unwrap_nif_value(cursor.db_ref, raw, cursor.moment, []) do
+                        %__MODULE__{} = ac -> Xitdb.materialize(ac)
+                        scalar -> scalar
+                      end
 
-                      {:error, reason} ->
-                        raise Xitdb.Error, reason: reason
-                    end
+                    {:error, reason} ->
+                      raise Xitdb.Error, reason: reason
+                  end
 
-                  rel_steps = Enum.drop(parse_selector_steps_simple(to_ov), length(base_fwd))
-                  put_overlay_steps(acc, rel_steps, fork_val)
+                rel_steps = Enum.drop(parse_selector_steps_simple(to_ov), length(base_fwd))
+                put_overlay_steps(acc, rel_steps, fork_val)
 
-                :none ->
-                  acc
-              end
-            else
-              acc
+              :none ->
+                acc
             end
-          end)
-        end
+          else
+            acc
+          end
+        end)
 
       matching_overrides =
         cursor.staged_overrides
@@ -1613,15 +1601,11 @@ defmodule Xitdb.Cursor do
         |> Enum.sort_by(fn {_sel, rel_steps, _} -> length(rel_steps) end)
 
       {list_descendant_overrides, pre_list_overrides} =
-        if map_size(cursor.staged_list_edits) == 0 do
-          {[], matching_overrides}
-        else
-          Enum.split_with(matching_overrides, fn {sel, _rel_steps, _val} ->
-            Enum.any?(cursor.staged_list_edits, fn {list_sel, _} ->
-              sel != list_sel and selector_prefix?(sel, list_sel)
-            end)
+        Enum.split_with(matching_overrides, fn {sel, _rel_steps, _val} ->
+          Enum.any?(cursor.staged_list_edits, fn {list_sel, _} ->
+            sel != list_sel and selector_prefix?(sel, list_sel)
           end)
-        end
+        end)
 
       with_pre_overrides =
         Enum.reduce(pre_list_overrides, with_forks, fn {_sel, rel_steps, val}, acc ->

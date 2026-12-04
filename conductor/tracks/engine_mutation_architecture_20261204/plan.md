@@ -37,12 +37,12 @@
     - [x] Run `mix precommit`.
 
 ## Phase 4: Micro-Guard Cleanup, Full Muex Gate & 1v1 Benchmark Verification
-- [ ] Task: Prune redundant BEAM micro-guards and equivalent multi-clause duplicates
-    - [ ] Remove no-op `if list == []` / `if map_size(m) == 0` guards before `Enum.reduce/3` across `cursor.ex`, `ash/query.ex`, and `ash/mutator.ex`.
-    - [ ] Remove redundant `nil` checks before map lookups on atom-keyed maps (e.g., `nested_fk != nil and Map.has_key?(eq_map, nested_fk)`).
-    - [ ] Collapse equivalent multi-clause base cases or add short-circuit contract tests where load-bearing.
-- [ ] Task: Full verification gates
-    - [ ] Run `odin check native -no-entry-point -collection:xitdb=native/xitdb-odin/xitdb` and `odin check benchmarks -collection:xitdb=native/xitdb-odin/xitdb`.
-    - [ ] Run `mix precommit` and `mix credo --strict`.
-    - [ ] Run full `mix muex --mirror native` and confirm `>= 82.0%` overall and `>= 75.0%` on each of the 3 engine domains.
-    - [ ] Run `./benchmarks/compare_1v1.py --runs 5 --warmup 1` and verify zero performance regression (and update `benchmarks/README.md` if applicable).
+- [x] Task: Prune redundant BEAM micro-guards and equivalent multi-clause duplicates
+    - [x] Remove no-op `if list == []` / `if map_size(m) == 0` guards before `Enum.reduce/3` across `cursor.ex`, `ash/query.ex`, and `ash/mutator.ex`.
+    - [x] Remove redundant `nil` checks before map lookups on atom-keyed maps (e.g., `nested_fk != nil and Map.has_key?(eq_map, nested_fk)`).
+    - [x] Collapse equivalent multi-clause base cases or add short-circuit contract tests where load-bearing.
+- [x] Task: Full verification gates
+    - [x] Run `odin check native -no-entry-point -collection:xitdb=native/xitdb-odin/xitdb` and `odin check benchmarks -collection:xitdb=native/xitdb-odin/xitdb`.
+    - [x] Run `mix precommit` and `mix credo --strict`.
+    - [x] Run full `mix muex --mirror native` and confirm `>= 82.0%` overall and `>= 75.0%` on each of the 3 engine domains.
+    - [x] Run `./benchmarks/compare_1v1.py --runs 5 --warmup 1` and verify zero performance regression (and update `benchmarks/README.md` if applicable).
