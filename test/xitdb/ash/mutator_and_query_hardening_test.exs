@@ -5,7 +5,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     require Ash.Query
     import Ash.Expr
 
-    alias Xitdb.Ash.{DataLayer, Mutator, Store, TestSandbox}
+    alias Xitdb.Ash.DataLayer
+    alias Xitdb.Ash.Mutator
+    alias Xitdb.Ash.Store
+    alias Xitdb.Ash.TestSandbox
 
     defmodule HardeningStore do
       use Xitdb.Ash.Store
@@ -293,6 +296,327 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       assert {:ok, [3]} == DataLayer.calculate(Item, [expr(1 + 2)], %{})
       assert {:ok, [true]} == DataLayer.calculate(Item, [expr(priority == 10)], %{record: first})
       assert {:ok, [false]} == DataLayer.calculate(Item, [expr(priority == 20)], %{record: first})
+    end
+
+    test "indexed range tightening (inclusive vs exclusive), contradictions, MapSet IN, and bulk_create with existing collection" do
+      for {code, prio, status} <- [
+            {"r1", 10, :active},
+            {"r2", 20, :active},
+            {"r3", 30, :active},
+            {"r4", 40, :archived}
+          ] do
+        Item
+        |> Ash.Changeset.for_create(:create, %{
+          code: code,
+          category: "rng",
+          priority: prio,
+          status: status
+        })
+        |> Ash.create!(domain: Domain)
+      end
+
+      # tighter_min & tighter_max: both orders of inclusive vs exclusive at same boundary
+      assert [20, 30, 40] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority >= 10 and priority > 10)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [20, 30, 40] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority > 10 and priority >= 10)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [10, 20] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority <= 30 and priority < 30)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [10, 20] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority < 30 and priority <= 30)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      # Tighter numeric bound overrides looser bound in both orders
+      assert [30, 40] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority >= 10 and priority >= 30)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [30, 40] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority >= 30 and priority >= 10)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [10, 20] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority <= 40 and priority <= 20)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [10, 20] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority <= 20 and priority <= 40)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      # range_contradiction? vs inclusive point equality
+      assert [20] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority >= 20 and priority <= 20)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      assert [] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority > 20 and priority <= 20)
+               |> Ash.read!(domain: Domain)
+
+      assert [] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority >= 20 and priority < 20)
+               |> Ash.read!(domain: Domain)
+
+      assert [] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority >= 30 and priority <= 20)
+               |> Ash.read!(domain: Domain)
+
+      # merge_eq intersection & MapSet literal IN
+      assert [] ==
+               Item
+               |> Ash.Query.filter(
+                 category == "rng" and priority in [10, 20] and priority in [30, 40]
+               )
+               |> Ash.read!(domain: Domain)
+
+      assert [20] ==
+               Item
+               |> Ash.Query.filter(
+                 category == "rng" and priority in [10, 20] and priority in [20, 30]
+               )
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      set_filter = MapSet.new([10, 30])
+
+      assert [10, 30] ==
+               Item
+               |> Ash.Query.filter(category == "rng" and priority in ^set_filter)
+               |> Ash.Query.sort(priority: :asc)
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      # Bulk create into existing collection with identity index & duplicate conflict check
+      res =
+        Ash.bulk_create!(
+          [
+            %{code: "b1", category: "bulk", priority: 1, status: :active},
+            %{code: "b2", category: "bulk", priority: 2, status: :archived}
+          ],
+          Item,
+          :create,
+          domain: Domain,
+          return_records?: true
+        )
+
+      assert length(res.records) == 2
+
+      # Bulk create colliding with existing active identity raises/returns error
+      err_res =
+        Ash.bulk_create(
+          [%{code: "b1", category: "bulk", priority: 3, status: :active}],
+          Item,
+          :create,
+          domain: Domain
+        )
+
+      assert err_res.status == :error
+
+      # track_batch_identities: partial identity `where status == :active` allows duplicate :archived in same batch (kills L3557)
+      archived_ok =
+        Ash.bulk_create!(
+          [
+            %{code: "dup-arch", category: "bulk", priority: 1, status: :archived},
+            %{code: "dup-arch", category: "bulk", priority: 2, status: :archived}
+          ],
+          Item,
+          :create,
+          domain: Domain,
+          return_records?: true
+        )
+
+      assert length(archived_ok.records) == 2
+
+      # Same-batch active duplicate fails with Invalid error citing :code (kills L3577)
+      dup_active =
+        Ash.bulk_create(
+          [
+            %{code: "dup-act", category: "bulk", priority: 1, status: :active},
+            %{code: "dup-act", category: "bulk", priority: 2, status: :active}
+          ],
+          Item,
+          :create,
+          domain: Domain,
+          return_errors?: true
+        )
+
+      assert dup_active.status == :error
+
+      assert Enum.any?(dup_active.errors, fn err ->
+               :code in Map.get(err, :fields, []) or
+                 Enum.any?(Map.get(err, :errors, []), &(:code in Map.get(&1, :fields, [])))
+             end)
+    end
+
+    test "upsert key matching (identity keys, arbitrary keys, nil-key guard), Sequences.plan_pk boundary, and update_query return_records?" do
+      # Seed an item with unique label and one with nil label
+      labeled =
+        Item
+        |> Ash.Changeset.for_create(:create, %{
+          code: "u1",
+          category: "up",
+          priority: 10,
+          status: :active,
+          label: "lbl-1"
+        })
+        |> Ash.create!(domain: Domain)
+
+      nil_labeled =
+        Item
+        |> Ash.Changeset.for_create(:create, %{
+          code: "u2",
+          category: "up",
+          priority: 20,
+          status: :archived,
+          label: nil
+        })
+        |> Ash.create!(domain: Domain)
+
+      # 1. Upsert with identity=nil and keys=[:code] matches identity :unique_active_code (kills L3603/L3605)
+      cs_code =
+        Item
+        |> Ash.Changeset.for_create(:upsert_by_code, %{
+          code: "u1",
+          category: "up",
+          priority: 99,
+          status: :active,
+          label: "lbl-updated"
+        })
+
+      {:ok, up_code} = Mutator.upsert(Item, cs_code, [:code], nil)
+      assert up_code.id == labeled.id
+      assert up_code.priority == 99
+      assert up_code.label == "lbl-updated"
+
+      # 2. Upsert with arbitrary non-identity keys=[:label] matches non-nil label (kills L3614)
+      cs_lbl =
+        Item
+        |> Ash.Changeset.for_create(:create, %{
+          code: "u1-newcode",
+          category: "up",
+          priority: 77,
+          status: :archived,
+          label: "lbl-updated"
+        })
+
+      {:ok, up_lbl} = Mutator.upsert(Item, cs_lbl, [:label], nil)
+      assert up_lbl.id == labeled.id
+      assert up_lbl.priority == 77
+
+      # 3. Upsert with arbitrary keys=[:label] when label is nil MUST NOT match existing nil-labeled record (kills L3656)
+      cs_nil_lbl =
+        Item
+        |> Ash.Changeset.for_create(:create, %{
+          code: "u3-nil",
+          category: "up",
+          priority: 30,
+          status: :archived,
+          label: nil
+        })
+
+      {:ok, created_nil} = Mutator.upsert(Item, cs_nil_lbl, [:label], nil)
+      assert created_nil.id != nil_labeled.id
+
+      # Guard rejections on Mutator.upsert (kills L155)
+      assert_raise FunctionClauseError, fn ->
+        apply(Mutator, :upsert, ["not_a_module", cs_code, [:code], nil])
+      end
+
+      assert_raise FunctionClauseError, fn ->
+        apply(Mutator, :upsert, [Item, cs_code, :not_a_list, nil])
+      end
+
+      # 4. Sequences.plan_pk high-water mark boundary: current_val == prev returns no sequence ops (kills L4447 > to >=)
+      cursor_root =
+        case HardeningStore.current_db() do
+          %Xitdb.Cursor{} = c -> c
+          %Xitdb{} = h -> Xitdb.db(h)
+        end
+
+      col = Xitdb.Ash.Codec.scoped_collection(Item, nil)
+
+      assert {:ok, %{id: 50}, [], %{^col => 50}} =
+               Mutator.Sequences.plan_pk(cursor_root, Item, %{id: 50}, nil, %{col => 50})
+
+      assert {:ok, %{id: 51}, ops_51, %{^col => 51}} =
+               Mutator.Sequences.plan_pk(cursor_root, Item, %{id: 50 + 1}, nil, %{col => 50})
+
+      assert ops_51 != []
+
+      assert_raise FunctionClauseError, fn ->
+        apply(Mutator.Sequences, :plan_pk, [cursor_root, Item, :not_a_map, nil, %{}])
+      end
+
+      # 5. Mutator.update_query return_records?: false -> :ok vs return_records?: true -> {:ok, list} + telemetry (kills L122/L139)
+      handler_id = {__MODULE__, make_ref()}
+      parent = self()
+
+      :telemetry.attach(
+        handler_id,
+        [:xitdb, :ash, :mutation, :stop],
+        fn _event, meas, meta, _ -> send(parent, {:mut_tel, meta.action, meas.record_count}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      {:ok, q_upd} =
+        Item
+        |> Ash.Query.filter(category == "up")
+        |> Ash.Query.data_layer_query()
+
+      cs_upd_1 =
+        Ash.Changeset.for_update(hd(Ash.read!(Item, domain: Domain)), :update, %{priority: 55})
+
+      assert :ok = Mutator.update_query(q_upd, cs_upd_1, Item, %{return_records?: false})
+      assert_received {:mut_tel, :update_query, 3}
+
+      assert [55, 55, 55] ==
+               Item
+               |> Ash.Query.filter(category == "up")
+               |> Ash.read!(domain: Domain)
+               |> Enum.map(& &1.priority)
+
+      cs_upd_2 =
+        Ash.Changeset.for_update(hd(Ash.read!(Item, domain: Domain)), :update, %{priority: 66})
+
+      assert {:ok, recs} = Mutator.update_query(q_upd, cs_upd_2, Item, %{return_records?: true})
+      assert length(recs) == 3
+      assert Enum.all?(recs, &(&1.priority == 66))
     end
   end
 end

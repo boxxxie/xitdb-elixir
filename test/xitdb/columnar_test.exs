@@ -2,9 +2,10 @@ defmodule Xitdb.ColumnarTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias Xitdb.{Columnar, Error}
+  alias Xitdb.Columnar
   alias Xitdb.Columnar.Page
   alias Xitdb.Compression.Dictionary
+  alias Xitdb.Error
 
   @html_head "<!DOCTYPE html><html><head><style>.mail{color:#222}</style></head><body><div class=\"mail\">"
   @html_section String.duplicate(

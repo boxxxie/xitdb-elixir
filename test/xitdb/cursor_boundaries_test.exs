@@ -1,6 +1,8 @@
 defmodule Xitdb.CursorBoundariesTest do
   use ExUnit.Case, async: true
 
+  alias Xitdb.Cursor
+
   test "staged reads/writes/pops on counted_map and sorted_map canonicalize override selectors" do
     {:ok, db} = Xitdb.open(backend: :memory)
 
@@ -28,6 +30,7 @@ defmodule Xitdb.CursorBoundariesTest do
         end)
 
       snap = Xitdb.db(db)
+      assert %Cursor{} = snap
       assert snap["cm"]["a"] == 100
       assert snap["sm"]["x"] == 99
       assert snap["sm"]["y"] == nil

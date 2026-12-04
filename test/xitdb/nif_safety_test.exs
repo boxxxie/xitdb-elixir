@@ -1,7 +1,9 @@
 defmodule Xitdb.NifSafetyTest do
   use ExUnit.Case, async: true
 
-  alias Xitdb.{Error, NIF, Selector}
+  alias Xitdb.Error
+  alias Xitdb.NIF
+  alias Xitdb.Selector
 
   test "encodes long atoms (200+ chars) and multiple atoms within one transaction" do
     db = Xitdb.open!(backend: :memory)

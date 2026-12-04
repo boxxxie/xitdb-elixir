@@ -5,7 +5,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     require Ash.Query
 
     alias Spark.Error.DslError
-    alias Xitdb.Ash.{Compress, Info, Search, Store}
+    alias Xitdb.Ash.Compress
+    alias Xitdb.Ash.Info
+    alias Xitdb.Ash.Search
+    alias Xitdb.Ash.Store
     alias Xitdb.Columnar
     alias Xitdb.Compression.Dictionary
 

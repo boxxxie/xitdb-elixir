@@ -1,7 +1,8 @@
 defmodule Xitdb.ColumnarValidationTest do
   use ExUnit.Case, async: true
 
-  alias Xitdb.{Columnar, Error}
+  alias Xitdb.Columnar
+  alias Xitdb.Error
 
   test "put_rows/4, put_rows!/4, build_put_ops/4, and build_columnar_ops_for_groups/4 validate inputs" do
     assert {:error, %Error{reason: :invalid_options}} =

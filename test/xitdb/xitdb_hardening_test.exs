@@ -1,7 +1,8 @@
 defmodule Xitdb.HardeningTest do
   use ExUnit.Case, async: true
 
-  alias Xitdb.{Cursor, Error}
+  alias Xitdb.Cursor
+  alias Xitdb.Error
 
   test "open/0 defaults, compact/1 memory vs file backend, and max_decompressed_bytes boundaries" do
     {:ok, db} = Xitdb.open(backend: :memory)
@@ -227,5 +228,102 @@ defmodule Xitdb.HardeningTest do
     # number in tx_meta
     {:ok, meta} = Xitdb.tx_meta(db)
     assert meta["count"] == 42
+  end
+
+  test "select!/3 moment pinning at moment 0, at_moment root selector, and guard rejections" do
+    {:ok, db} = Xitdb.open(backend: :memory)
+    {:ok, db} = Xitdb.transact(db, %{"k" => "v0", "nested" => %{"a" => 1}})
+    {:ok, db} = Xitdb.transact(db, %{"k" => "v1", "nested" => %{"a" => 2}})
+    on_exit(fn -> Xitdb.close(db) end)
+
+    # Explicit @-1 selects latest moment even from a pinned snapshot; .k and @0.k read moment 0
+    snap0 = Xitdb.as_of(db, 0)
+    assert Xitdb.select!(snap0, ".k") == "v0"
+    assert Xitdb.select!(snap0, "@-1.k") == "v1"
+    assert Xitdb.select!(snap0, "@0.k") == "v0"
+    assert Xitdb.select!(snap0, [{:at_moment, -1}, {:hash_map, "k"}]) == "v1"
+    assert Xitdb.select!(snap0, [{:at_moment, 0}, {:hash_map, "k"}]) == "v0"
+
+    # [{:at_moment, 0}] is a root selector
+    at0_root = Xitdb.select!(db, [{:at_moment, 0}])
+    assert %Cursor{root: true, moment: 0} = at0_root
+    assert Xitdb.select!(at0_root, ".k") == "v0"
+
+    # select! and pull guard rejections (bad selector or bad opts)
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select!, [db, :bad_selector, []]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select!, [db, ".k", :bad_opts]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select!, [snap0, :bad_selector, []]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select!, [snap0, ".k", :bad_opts]) end
+
+    assert_raise FunctionClauseError, fn ->
+      apply(Xitdb, :select!, [Xitdb.db(db), :bad_selector, []])
+    end
+
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :pull, [snap0, ["k"], :bad_opts]) end
+
+    # Wildcard + nested pull on pinned moment 0 vs unpinned moment -1
+    assert {:ok, %{"k" => "v0", "nested" => %{"a" => 1}}} =
+             Xitdb.pull(snap0, ["*", {"nested", ["a"]}])
+
+    assert {:ok, %{"k" => "v1", "nested" => %{"a" => 2}}} =
+             Xitdb.pull(Xitdb.db(db), ["*", {"nested", ["a"]}])
+  end
+
+  test "select/3 guards across handles, empty cursor guards, base_moment < -1 / == 0, and empty meta" do
+    empty_db = Xitdb.open!(backend: :memory)
+    on_exit(fn -> Xitdb.close(empty_db) end)
+    empty_snap = Xitdb.db(empty_db)
+
+    # Empty :none cursor select & select! guard checks (kills L1052, L1199)
+    assert {:ok, ^empty_snap} = Xitdb.select(empty_snap, [])
+    assert {:ok, nil} = Xitdb.select(empty_snap, ".missing")
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select, [empty_snap, :bad, []]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select, [empty_snap, ".a", :bad]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select!, [empty_snap, :bad, []]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select!, [empty_snap, ".a", :bad]) end
+
+    # Non-empty db guards on select, transact, fork (kills L600, L766, L908, L1047, L1057)
+    payload = String.duplicate("compressible base_moment payload ", 15)
+
+    {:ok, db} =
+      Xitdb.transact(
+        empty_db,
+        %{"c" => {:compressed, payload, min_bytes: 0}, "a" => %{"x" => 1}},
+        meta: %{}
+      )
+
+    {:ok, db} =
+      Xitdb.transact(db, %{"c2" => {:compressed, payload, min_bytes: 0}}, base_moment: 0)
+
+    assert Xitdb.select!(db, ".c2") == payload
+
+    # base_moment: -2 (strictly < -1) inside fun transaction pins prior moment
+    {:ok, db} =
+      Xitdb.transact(
+        db,
+        fn root ->
+          assert root["c2"] == nil
+          put_in(root["branched"], true)
+        end,
+        base_moment: -2
+      )
+
+    assert Xitdb.select!(db, ".branched") == true
+    assert Xitdb.select!(db, ".c2") == nil
+
+    snap1 = Xitdb.as_of(db, 1)
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select, [db, :bad, []]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select, [db, ".a", :bad]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select, [snap1, :bad, []]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :select, [snap1, ".a", :bad]) end
+    assert {:error, _} = apply(Xitdb, :transact_ops, [db, [], :bad_opts])
+
+    assert_raise FunctionClauseError, fn ->
+      apply(Xitdb, :with_tx_context, [:bad, fn -> :ok end])
+    end
+
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :with_tx_context, [%{}, :not_fun]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :fork, [db, :bad_src, ".b"]) end
+    assert_raise FunctionClauseError, fn -> apply(Xitdb, :fork, [db, ".a", :bad_dst]) end
   end
 end

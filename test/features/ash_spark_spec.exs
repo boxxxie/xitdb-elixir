@@ -3,11 +3,9 @@ defmodule Xitdb.Features.AshSparkSpec do
 
   require Xitdb.Ash.Tx
 
-  alias Xitdb.TestSupport.AshFixtures.{
-    ExplicitTripleIndexedSchema,
-    PlainIndexedSchema,
-    TestIndexedOrg
-  }
+  alias Xitdb.TestSupport.AshFixtures.ExplicitTripleIndexedSchema
+  alias Xitdb.TestSupport.AshFixtures.PlainIndexedSchema
+  alias Xitdb.TestSupport.AshFixtures.TestIndexedOrg
 
   scenario "tx_for, tx_for!, and Xitdb.Ash.Tx macros maintain secondary B+Tree indexes across Ash resources, 2-tuple schemas, and 3-tuple schemas" do
     @given memory_database()

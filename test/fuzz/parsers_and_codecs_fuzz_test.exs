@@ -3,9 +3,15 @@ defmodule Xitdb.Fuzz.ParsersAndCodecsFuzzTest do
   use ExFuzz
 
   alias Ash.Resource.Attribute
-  alias Xitdb.{Columnar, Compression, Error, Pull, Selector, Sigils}
-  alias Xitdb.Ash.{Codec, Search}
+  alias Xitdb.Columnar
   alias Xitdb.Columnar.Page
+  alias Xitdb.Compression
+  alias Xitdb.Error
+  alias Xitdb.Pull
+  alias Xitdb.Selector
+  alias Xitdb.Sigils
+  alias Xitdb.Ash.Codec
+  alias Xitdb.Ash.Search
 
   @moduletag timeout: 500
 

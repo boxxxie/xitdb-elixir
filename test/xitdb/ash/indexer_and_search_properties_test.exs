@@ -5,9 +5,14 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
     require Ash.Query
 
-    alias Xitdb.Ash.{Indexer, Search, Store}
+    alias Xitdb.Ash.Indexer
+    alias Xitdb.Ash.Search
+    alias Xitdb.Ash.Store
     alias Xitdb.Ash.Search.Storage, as: SearchStorage
-    alias Xitdb.TestSupport.{AgendaSession, MdmDomain, MdmStore, Organization}
+    alias Xitdb.TestSupport.AgendaSession
+    alias Xitdb.TestSupport.MdmDomain
+    alias Xitdb.TestSupport.MdmStore
+    alias Xitdb.TestSupport.Organization
 
     property "BM25 corpus doc_count and total_len never drift across arbitrary insert/update/delete streams" do
       vocab = ["polar", "asset", "macro", "credit", "quant", "infrastructure", "yield"]

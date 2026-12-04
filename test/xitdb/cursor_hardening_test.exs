@@ -235,4 +235,115 @@ defmodule Xitdb.CursorHardeningTest do
     assert Enum.count(Xitdb.db(db)["cm"]) == 4
     assert Xitdb.select!(db, ".sm.z") == 30
   end
+
+  test "canonical_override_selector normalizes #/$ keys in staged_overrides and get_and_update reads current values across BEAM op patterns" do
+    db =
+      Xitdb.open!(backend: :memory)
+      |> Xitdb.transact!(%{
+        "cm" => Xitdb.counted_map(%{"a" => 10}),
+        "sm" => Xitdb.sorted_map(%{"b" => 20}),
+        "map_val" => %{"x" => 5},
+        "bin_val" => "hi",
+        "case_val" => "one",
+        "int_val" => 1
+      })
+
+    on_exit(fn -> Xitdb.close(db) end)
+
+    db =
+      Xitdb.transact!(db, fn root ->
+        root = put_in(root["cm"]["a"], 11)
+        root = put_in(root["sm"]["b"], 21)
+
+        # Canonical keys must be stored with '.' prefix, not '#' or '$'
+        assert Map.has_key?(root.staged_overrides, ".cm.a")
+        assert Map.has_key?(root.staged_overrides, ".sm.b")
+        refute Map.has_key?(root.staged_overrides, "#cm.a")
+        refute Map.has_key?(root.staged_overrides, "$sm.b")
+
+        # get_and_update callbacks that inspect current value via struct match, binary interp, BIF, and case
+        {old_tag, root} =
+          get_and_update_in(root["map_val"], fn %Cursor{tag: tag} ->
+            {tag, %{"x" => 6}}
+          end)
+
+        assert old_tag == :hash_map
+
+        {old_len, root} =
+          get_and_update_in(root["bin_val"], fn s ->
+            {byte_size(s), <<s::binary, "!">>}
+          end)
+
+        assert old_len == 2
+
+        {old_case, root} =
+          get_and_update_in(root["case_val"], fn
+            "one" -> {"one", "two"}
+            other -> {other, "other"}
+          end)
+
+        assert old_case == "one"
+
+        {old_int, root} =
+          get_and_update_in(root["int_val"], fn
+            1 -> {1, 2}
+            other -> {other, 99}
+          end)
+
+        assert old_int == 1
+        root
+      end)
+
+    snap = Xitdb.db(db)
+    assert snap["cm"]["a"] == 11
+    assert snap["sm"]["b"] == 21
+    assert snap["map_val"]["x"] == 6
+    assert snap["bin_val"] == "hi!"
+    assert snap["case_val"] == "two"
+    assert snap["int_val"] == 2
+  end
+
+  test "tx_mode negative indices on disk & staged lists, extended list count, and out-of-bounds insert_at/delete_at" do
+    db =
+      Xitdb.open!(backend: :memory)
+      |> Xitdb.transact!(%{
+        "arr" => [10, 20, 30],
+        "ext" => [%{"x" => 1}],
+        "larr" => Xitdb.linked_list(["p", "q"])
+      })
+
+    on_exit(fn -> Xitdb.close(db) end)
+
+    db =
+      Xitdb.transact!(db, fn root ->
+        # Negative indices on persisted list in tx_mode (kills L465)
+        assert root["arr"][-1] == 30
+        assert root["arr"][-3] == 10
+        assert root["arr"][-4] == nil
+
+        # Negative indices on staged ancestor list override (kills L722)
+        root = put_in(root["staged_list"], [100, 200, 300])
+        assert root["staged_list"][-1] == 300
+        assert root["staged_list"][-3] == 100
+        assert root["staged_list"][-4] == nil
+
+        root
+      end)
+
+    snap = Xitdb.db(db)
+    assert Xitdb.materialize(snap["staged_list"]) == [100, 200, 300]
+
+    # Out-of-bounds insert_at / delete_at are ignored in staged materialize preview (kills L1911, L1915)
+    assert {:error, %Xitdb.Error{}} =
+             Xitdb.transact(db, fn root ->
+               root = Xitdb.insert_at(root, ".larr", -1, "bad-neg")
+               root = Xitdb.insert_at(root, ".larr", 99, "bad-hi")
+               root = Xitdb.delete_at(root, ".larr", -1)
+               root = Xitdb.delete_at(root, ".larr", 99)
+               assert Xitdb.materialize(root["larr"]) == ["p", "q"]
+               root
+             end)
+
+    assert Xitdb.materialize(Xitdb.db(db)["larr"]) == ["p", "q"]
+  end
 end

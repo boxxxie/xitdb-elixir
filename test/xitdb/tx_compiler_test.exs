@@ -1,7 +1,8 @@
 defmodule Xitdb.TxCompilerTest do
   use ExUnit.Case, async: true
 
-  alias Xitdb.{Collection, TxCompiler}
+  alias Xitdb.Collection
+  alias Xitdb.TxCompiler
 
   test "encode_value/1 encodes nested structs inside maps, lists, and Collections without re-wrapping plain values" do
     dec = Decimal.new("12.34")

@@ -6,15 +6,13 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
     alias Xitdb.Ash.Search
 
-    alias Xitdb.TestSupport.{
-      AppDomain,
-      AppStore,
-      DirectMessage,
-      MdmDomain,
-      MdmStore,
-      MemberProfile,
-      TableTalkSeat
-    }
+    alias Xitdb.TestSupport.AppDomain
+    alias Xitdb.TestSupport.AppStore
+    alias Xitdb.TestSupport.DirectMessage
+    alias Xitdb.TestSupport.MdmDomain
+    alias Xitdb.TestSupport.MdmStore
+    alias Xitdb.TestSupport.MemberProfile
+    alias Xitdb.TestSupport.TableTalkSeat
 
     def capture_checkpoint do
       %{

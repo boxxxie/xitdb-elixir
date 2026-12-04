@@ -2,7 +2,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
   defmodule Xitdb.Ash.StoreTest do
     use ExUnit.Case, async: true
 
-    alias Xitdb.Ash.{LeaseError, Store}
+    alias Xitdb.Ash.LeaseError
+    alias Xitdb.Ash.Store
 
     defmodule ParentOrg do
       use Ash.Resource,

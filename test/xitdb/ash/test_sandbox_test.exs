@@ -2,7 +2,9 @@ if Code.ensure_loaded?(Ash.DataLayer) do
   defmodule Xitdb.Ash.TestSandboxTest do
     use ExUnit.Case, async: true
 
-    alias Xitdb.Ash.{LeaseError, Store, TestSandbox}
+    alias Xitdb.Ash.LeaseError
+    alias Xitdb.Ash.Store
+    alias Xitdb.Ash.TestSandbox
 
     setup_all do
       TestSandbox.init()

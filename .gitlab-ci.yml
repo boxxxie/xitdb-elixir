@@ -11,7 +11,7 @@ variables:
   GIT_SUBMODULE_STRATEGY: "none"
   MUEX_FAIL_AT: "75"
   MUEX_SERVER_TYPE: "cx43"
-  MUEX_SNAPSHOT: "462520062"
+  MUEX_SNAPSHOT: "463609822"
 
 muex:smoke:
   stage: muex

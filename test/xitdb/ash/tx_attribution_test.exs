@@ -3,7 +3,11 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     use Xitdb.AshCase
 
     alias Xitdb.Ash.Store
-    alias Xitdb.TestSupport.{AppDomain, DirectMessage, MdmDomain, MdmStore, Organization}
+    alias Xitdb.TestSupport.AppDomain
+    alias Xitdb.TestSupport.DirectMessage
+    alias Xitdb.TestSupport.MdmDomain
+    alias Xitdb.TestSupport.MdmStore
+    alias Xitdb.TestSupport.Organization
 
     test "Ash create, update, and destroy stamp standardized __tx attribution and actor metadata" do
       actor = %{id: 42, email: "ada@example.com"}

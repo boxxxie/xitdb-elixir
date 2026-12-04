@@ -1,7 +1,8 @@
 defmodule Xitdb.SelectorTest do
   use ExUnit.Case, async: true
 
-  alias Xitdb.{Selector, TxCompiler}
+  alias Xitdb.Selector
+  alias Xitdb.TxCompiler
 
   test "format_path_steps formats mixed maps, typed steps, and linked indices" do
     steps = [{:counted, :users}, "alice.liddell", :todos, [0]]

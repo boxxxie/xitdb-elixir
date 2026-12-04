@@ -2,7 +2,8 @@ defmodule Xitdb.PullCompileTest do
   use ExUnit.Case, async: true
   doctest Xitdb.Pull
 
-  alias Xitdb.{Error, Pull}
+  alias Xitdb.Error
+  alias Xitdb.Pull
 
   test "inclusive ranges translate to half-open [first..last + 1] bounds" do
     assert Pull.compile!(todos: 0..0) == "{todos[0..1]}"
