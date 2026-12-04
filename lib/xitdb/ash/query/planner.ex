@@ -97,8 +97,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
-    @spec select_narrowing(module(), map(), map(), term()) :: {Plan.strategy(), Plan.narrowing()}
-    def select_narrowing(resource, eq_map, range_map, tenant) do
+    defp select_narrowing(resource, eq_map, range_map, tenant) do
       [pk_name | _] = Ash.Resource.Info.primary_key(resource)
       nested_fk = nested_foreign_key(resource)
 

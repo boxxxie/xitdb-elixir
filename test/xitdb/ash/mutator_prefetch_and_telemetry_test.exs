@@ -174,7 +174,21 @@ if Code.ensure_loaded?(Ash.DataLayer) do
             return_errors?: true
           )
 
-        assert pk_dup.status == :error
+        assert %Ash.BulkResult{
+                 status: :error,
+                 errors: [
+                   %Ash.Error.Invalid{
+                     errors: [
+                       %Ash.Error.Changes.InvalidChanges{
+                         fields: [:id],
+                         message: "has already been taken"
+                       }
+                     ]
+                   }
+                 ]
+               } = pk_dup
+
+        assert length(Ash.read!(ParentEvent, domain: Domain)) == 2
 
         # 3. Existing identity collision in DB rejected via authoritative prefetched_identities
         id_dup =
@@ -186,7 +200,21 @@ if Code.ensure_loaded?(Ash.DataLayer) do
             return_errors?: true
           )
 
-        assert id_dup.status == :error
+        assert %Ash.BulkResult{
+                 status: :error,
+                 errors: [
+                   %Ash.Error.Invalid{
+                     errors: [
+                       %Ash.Error.Changes.InvalidChanges{
+                         fields: [:slug],
+                         message: "has already been taken"
+                       }
+                     ]
+                   }
+                 ]
+               } = id_dup
+
+        assert length(Ash.read!(ParentEvent, domain: Domain)) == 2
 
         # 4. allow_existing_cursor?: true overwrites existing PK and releases old identity key
         %Ash.BulkResult{status: :success, records: [updated]} =
@@ -228,7 +256,21 @@ if Code.ensure_loaded?(Ash.DataLayer) do
             return_errors?: true
           )
 
-        assert missing_empty.status == :error
+        assert %Ash.BulkResult{
+                 status: :error,
+                 errors: [
+                   %Ash.Error.Invalid{
+                     errors: [
+                       %Ash.Error.Changes.InvalidChanges{
+                         fields: [:event_id],
+                         message: "does not exist"
+                       }
+                     ]
+                   }
+                 ]
+               } = missing_empty
+
+        assert Ash.read!(ChildSession, domain: Domain) == []
 
         ev = Ash.create!(ParentEvent, %{id: 100, slug: "ev-100", title: "Conf"}, domain: Domain)
 
@@ -242,7 +284,21 @@ if Code.ensure_loaded?(Ash.DataLayer) do
             return_errors?: true
           )
 
-        assert missing_parent.status == :error
+        assert %Ash.BulkResult{
+                 status: :error,
+                 errors: [
+                   %Ash.Error.Invalid{
+                     errors: [
+                       %Ash.Error.Changes.InvalidChanges{
+                         fields: [:event_id],
+                         message: "does not exist"
+                       }
+                     ]
+                   }
+                 ]
+               } = missing_parent
+
+        assert Ash.read!(ChildSession, domain: Domain) == []
 
         # 3. Valid parent succeeds on empty child collection
         %Ash.BulkResult{status: :success, records: [s1, s2]} =
@@ -269,7 +325,21 @@ if Code.ensure_loaded?(Ash.DataLayer) do
             return_errors?: true
           )
 
-        assert dup_nested.status == :error
+        assert %Ash.BulkResult{
+                 status: :error,
+                 errors: [
+                   %Ash.Error.Invalid{
+                     errors: [
+                       %Ash.Error.Changes.InvalidChanges{
+                         fields: [:id],
+                         message: "has already been taken"
+                       }
+                     ]
+                   }
+                 ]
+               } = dup_nested
+
+        assert length(Ash.read!(ChildSession, domain: Domain)) == 2
 
         # 5. allow_existing_cursor?: true overwrites existing nested child cleanly
         %Ash.BulkResult{status: :success, records: [overwritten]} =

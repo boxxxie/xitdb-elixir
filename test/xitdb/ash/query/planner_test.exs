@@ -511,7 +511,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
               score: 10,
               category: "eng",
               priority: 1,
-              label: "A"
+              label: "A",
+              notes: "drop"
             },
             domain: Domain
           )
@@ -526,7 +527,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
               score: 25,
               category: "eng",
               priority: 2,
-              label: "B"
+              label: "B",
+              notes: "keep"
             },
             domain: Domain
           )
@@ -541,7 +543,24 @@ if Code.ensure_loaded?(Ash.DataLayer) do
               score: 50,
               category: "ops",
               priority: 3,
-              label: "C"
+              label: "C",
+              notes: "keep"
+            },
+            domain: Domain
+          )
+
+        _b4 =
+          Ash.create!(
+            Board,
+            %{
+              id: 4,
+              slug: "b-4",
+              status: :active,
+              score: 5,
+              category: "eng",
+              priority: 4,
+              label: "D",
+              notes: "keep"
             },
             domain: Domain
           )
@@ -552,16 +571,16 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
         db = PlannerStore.current_db()
 
-        # 1. Indexed query with pure + derived filter (Stage 3 prefilters before Stage 4 calc)
+        # 1. Indexed query with unindexed pure + derived filter (Stage 3 drops b1 before Stage 4 drops b4)
         q_derived =
           Board
-          |> Ash.Query.filter(status == :active and double_score >= 40)
+          |> Ash.Query.filter(status == :active and notes == "keep" and double_score >= 40)
           |> build_dl_query()
 
         assert {:ok, [%{id: 2}], stats_derived} = Query.execute_with_stats(db, q_derived, Board)
         assert stats_derived.narrowing_strategy == :secondary_index
-        assert stats_derived.candidate_count == 2
-        assert stats_derived.hydrated_count == 2
+        assert stats_derived.candidate_count == 3
+        assert stats_derived.hydrated_count == 3
         assert stats_derived.prefiltered_count == 2
         assert stats_derived.result_count == 1
 

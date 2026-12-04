@@ -428,6 +428,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           prefetched_parent_locs: prefetch.prefetched_parent_locs,
           prefetched_parents: prefetch.prefetched_parents,
           prefetched_identities: prefetch.prefetched_identities,
+          computed_id_keys: prefetch.computed_id_keys,
           verified_parents: MapSet.new(),
           idx_slots: prefetch.idx_slots,
           unique_seen: %{},
@@ -498,6 +499,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                      record,
                      scoped_col,
                      doc_id,
+                     idx,
                      tenant,
                      st_after_existing
                    ),
@@ -704,7 +706,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           prefetched_parent_locs: prefetched_parent_locs,
           prefetched_parents: prefetched_parents,
           idx_slots: idx_slots,
-          prefetched_identities: prefetched_identities
+          prefetched_identities: prefetched_identities,
+          computed_id_keys: %{}
         }
       else
         attr_tenant? = Ash.Resource.Info.multitenancy_strategy(resource) == :attribute
@@ -712,7 +715,9 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         tenant_attr =
           if attr_tenant?, do: Ash.Resource.Info.multitenancy_attribute(resource), else: nil
 
-        need_pk? = any_col_exists? or any_id_exists?
+        need_pk? =
+          any_col_exists? or any_id_exists? or
+            (any_parent_exists? and nested_spec.foreign_key == pk_name)
 
         pre_acc = %{
           seq_state: seq_state,
@@ -720,24 +725,18 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           parent_loc_keys: %{},
           parent_check_keys: %{},
           nested_existing_refs: [],
-          id_keys: %{}
+          id_keys: %{},
+          computed_id_keys: %{}
         }
 
         collected =
-          Enum.reduce(items, pre_acc, fn {cs, _idx, scoped_col, after_atomics}, acc ->
+          Enum.reduce(items, pre_acc, fn {cs, idx, scoped_col, after_atomics}, acc ->
             tenant = cs.tenant
 
-            record =
-              if attr_tenant? and tenant != nil and is_nil(Map.get(after_atomics, tenant_attr)) do
-                Map.put(after_atomics, tenant_attr, tenant)
-              else
-                after_atomics
-              end
-
-            {rec_for_scan, next_seq} =
+            {rec_with_pk, next_seq} =
               if need_pk? do
                 allocate_bulk_pk(
-                  record,
+                  after_atomics,
                   scoped_col,
                   pk_name,
                   int_pk?,
@@ -745,7 +744,18 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                   acc.seq_state
                 )
               else
-                {record, acc.seq_state}
+                {after_atomics, acc.seq_state}
+              end
+
+            rec_for_scan =
+              if any_id_exists? do
+                finalize_loaded_record(resource, rec_with_pk, tenant)
+              else
+                if attr_tenant? and tenant != nil and is_nil(Map.get(rec_with_pk, tenant_attr)) do
+                  Map.put(rec_with_pk, tenant_attr, tenant)
+                else
+                  rec_with_pk
+                end
               end
 
             acc1 =
@@ -835,13 +845,23 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                   id_key = {id_col, slot}
 
                   if Map.get(idx_slots, id_key) != nil do
-                    case Indexer.active_identity_key(resource, identity, rec_for_scan, tenant) do
-                      nil ->
-                        id_acc
+                    new_key =
+                      Indexer.active_identity_key(resource, identity, rec_for_scan, tenant)
 
-                      new_key ->
-                        hex_key = IndexStorage.encode_btree_key(new_key)
-                        Map.update!(id_acc, :id_keys, &put_bucket_key(&1, id_key, hex_key))
+                    id_acc1 =
+                      Map.update!(
+                        id_acc,
+                        :computed_id_keys,
+                        &Map.put(&1, {idx, identity.name}, new_key)
+                      )
+
+                    case new_key do
+                      nil ->
+                        id_acc1
+
+                      key_bin ->
+                        hex_key = IndexStorage.encode_btree_key(key_bin)
+                        Map.update!(id_acc1, :id_keys, &put_bucket_key(&1, id_key, hex_key))
                     end
                   else
                     id_acc
@@ -905,7 +925,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           prefetched_parent_locs: prefetched_parent_locs,
           prefetched_parents: prefetched_parents,
           idx_slots: idx_slots,
-          prefetched_identities: prefetched_identities
+          prefetched_identities: prefetched_identities,
+          computed_id_keys: collected.computed_id_keys
         }
       end
     end
@@ -1173,6 +1194,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
            _record,
            _scoped_col,
            _doc_id,
+           _idx,
            _tenant,
            st
          ),
@@ -1185,12 +1207,18 @@ if Code.ensure_loaded?(Ash.DataLayer) do
            record,
            scoped_col,
            doc_id,
+           idx,
            tenant,
            st
          ) do
       Enum.reduce_while(identities, {:ok, st}, fn identity, {:ok, acc_st} ->
         old_key = Indexer.active_identity_key(resource, identity, existing_record, tenant)
-        new_key = Indexer.active_identity_key(resource, identity, record, tenant)
+
+        new_key =
+          case Map.fetch(acc_st.computed_id_keys, {idx, identity.name}) do
+            {:ok, precomputed} -> precomputed
+            :error -> Indexer.active_identity_key(resource, identity, record, tenant)
+          end
 
         if is_nil(old_key) and is_nil(new_key) do
           {:cont, {:ok, acc_st}}
@@ -1377,28 +1405,32 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                missing_keys
              ) do
           {:ok, map} when is_map(map) ->
-            Enum.reduce(missing_keys, [], fn key, acc ->
-              case Map.fetch(map, key) do
-                {:ok, {:tagged, tag, _} = v} when tag in ["cz", "zs", "zd", "bp", "pg"] ->
-                  if is_nil(
-                       Xitdb.Cursor.unwrap_nif_value(
-                         existing_cur.db_ref,
-                         v,
-                         existing_cur.moment
-                       )
-                     ) do
-                    acc
-                  else
+            if map_size(map) == 0 do
+              []
+            else
+              Enum.reduce(missing_keys, [], fn key, acc ->
+                case Map.fetch(map, key) do
+                  {:ok, {:tagged, tag, _} = v} when tag in ["cz", "zs", "zd", "bp", "pg"] ->
+                    if is_nil(
+                         Xitdb.Cursor.unwrap_nif_value(
+                           existing_cur.db_ref,
+                           v,
+                           existing_cur.moment
+                         )
+                       ) do
+                      acc
+                    else
+                      [key | acc]
+                    end
+
+                  {:ok, v} when not is_nil(v) ->
                     [key | acc]
-                  end
 
-                {:ok, v} when not is_nil(v) ->
-                  [key | acc]
-
-                _ ->
-                  acc
-              end
-            end)
+                  _ ->
+                    acc
+                end
+              end)
+            end
 
           {:error, reason} ->
             raise Xitdb.Error, reason: reason

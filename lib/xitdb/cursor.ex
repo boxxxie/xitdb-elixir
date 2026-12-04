@@ -17,6 +17,7 @@ defmodule Xitdb.Cursor do
   """
 
   @behaviour Access
+  @on_load :register_beam_tracer
 
   alias Xitdb.Cursor.AccessAnalyzer
   alias Xitdb.{NIF, Selector, TxCompiler}
@@ -589,11 +590,15 @@ defmodule Xitdb.Cursor do
          %__MODULE__{staged_overrides: overrides} = cursor,
          child_steps
        ) do
-    selector = steps_to_override_key(child_steps)
+    if map_size(overrides) == 0 do
+      :error
+    else
+      selector = steps_to_override_key(child_steps)
 
-    case staged_descendant_tag(overrides, selector, child_steps) do
-      {:ok, desc_tag} -> {:ok, virtual_staged_cursor(cursor, child_steps, desc_tag)}
-      :none -> :error
+      case staged_descendant_tag(overrides, selector, child_steps) do
+        {:ok, desc_tag} -> {:ok, virtual_staged_cursor(cursor, child_steps, desc_tag)}
+        :none -> :error
+      end
     end
   end
 
@@ -1601,11 +1606,15 @@ defmodule Xitdb.Cursor do
         |> Enum.sort_by(fn {_sel, rel_steps, _} -> length(rel_steps) end)
 
       {list_descendant_overrides, pre_list_overrides} =
-        Enum.split_with(matching_overrides, fn {sel, _rel_steps, _val} ->
-          Enum.any?(cursor.staged_list_edits, fn {list_sel, _} ->
-            sel != list_sel and selector_prefix?(sel, list_sel)
+        if map_size(cursor.staged_list_edits) == 0 do
+          {[], matching_overrides}
+        else
+          Enum.split_with(matching_overrides, fn {sel, _rel_steps, _val} ->
+            Enum.any?(cursor.staged_list_edits, fn {list_sel, _} ->
+              sel != list_sel and selector_prefix?(sel, list_sel)
+            end)
           end)
-        end)
+        end
 
       with_pre_overrides =
         Enum.reduce(pre_list_overrides, with_forks, fn {_sel, rel_steps, val}, acc ->
@@ -2416,6 +2425,20 @@ defimpl Enumerable, for: Xitdb.Cursor do
       {:ok, {_kind, []}} ->
         {:done, acc}
 
+      {:ok, {:plain_entries, raw_chunk}} when not cursor.tx_mode ->
+        chunk_len = length(raw_chunk)
+        next_size = if chunk_len < chunk_size, do: 0, else: next_chunk_size(chunk_size)
+
+        do_reduce_plain(
+          cursor,
+          elem_idx,
+          offset + chunk_len,
+          next_size,
+          raw_chunk,
+          {:cont, acc},
+          fun
+        )
+
       {:ok, {_kind, raw_chunk}} ->
         chunk_len = length(raw_chunk)
         next_size = if chunk_len < chunk_size, do: 0, else: next_chunk_size(chunk_size)
@@ -2433,6 +2456,21 @@ defimpl Enumerable, for: Xitdb.Cursor do
       {:error, reason} ->
         raise Xitdb.Error, reason: reason
     end
+  end
+
+  defp do_reduce_plain(_cursor, _elem_idx, _offset, _chunk_size, _buf, {:halt, acc}, _fun),
+    do: {:halted, acc}
+
+  defp do_reduce_plain(cursor, elem_idx, offset, chunk_size, buf, {:suspend, acc}, fun) do
+    {:suspended, acc, &do_reduce_plain(cursor, elem_idx, offset, chunk_size, buf, &1, fun)}
+  end
+
+  defp do_reduce_plain(cursor, elem_idx, offset, chunk_size, [head | tail], {:cont, acc}, fun) do
+    do_reduce_plain(cursor, elem_idx + 1, offset, chunk_size, tail, fun.(head, acc), fun)
+  end
+
+  defp do_reduce_plain(cursor, elem_idx, offset, chunk_size, [], {:cont, acc}, fun) do
+    do_reduce(cursor, elem_idx, offset, chunk_size, [], {:cont, acc}, fun)
   end
 
   defp next_chunk_size(16), do: 64

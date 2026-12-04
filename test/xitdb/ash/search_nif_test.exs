@@ -522,6 +522,12 @@ defmodule Xitdb.Ash.SearchNifTest do
     assert db["btree"]["b_tagged_long"] == {:tagged, "md", long_tagged_val}
     assert db["btree"]["b_large"] == large_bytes
     assert db["btree"]["b_empty"] == ""
+
+    # Container holding a {:tagged, ...} value sets needs_unwrap -> {:entries, ...}
+    assert {:ok, {:entries, btree_entries}} =
+             Xitdb.NIF.nif_slot_entries(db.db_ref, btree.tag_id, btree.value, 0, -1)
+
+    assert Enum.any?(btree_entries, &match?({"b_tagged_short", {:tagged, "tx", _}}, &1))
   end
 
   test "rejects .Bytes slots below HEADER_LENGTH and handles nil/scalar entries in scan_prefix_cursors" do
