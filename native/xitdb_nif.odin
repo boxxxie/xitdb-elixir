@@ -166,6 +166,8 @@ ATOM_BULK_INDEX_PUTS:       ERL_NIF_TERM
 ATOM_UNIQUE:                ERL_NIF_TERM
 ATOM_COUNTED_SET_ADD:       ERL_NIF_TERM
 ATOM_HASH_MAP_MERGE:        ERL_NIF_TERM
+ATOM_PLAIN_ENTRIES:         ERL_NIF_TERM
+ATOM_ENTRIES:               ERL_NIF_TERM
 TAG_ATOMS:                  [17]ERL_NIF_TERM
 
 make_atom :: proc(env: ErlNifEnv, s: string) -> ERL_NIF_TERM {
@@ -248,6 +250,8 @@ odin_nif_init_atoms :: proc "c" (env: ErlNifEnv) {
 	ATOM_UNIQUE                = make_atom(env, "unique")
 	ATOM_COUNTED_SET_ADD       = make_atom(env, "counted_set_add")
 	ATOM_HASH_MAP_MERGE        = make_atom(env, "hash_map_merge")
+	ATOM_PLAIN_ENTRIES         = make_atom(env, "plain_entries")
+	ATOM_ENTRIES               = make_atom(env, "entries")
 
 	for i in 0 ..< 17 {
 		TAG_ATOMS[i] = make_atom(env, tag_to_atom_name(xitdb.Tag(u8(i))))
@@ -477,11 +481,15 @@ slot_to_term :: proc(
 	raw_tagged: bool = false,
 	codec_err: ^string = nil,
 	max_bytes: u64 = MAX_NIF_DECOMPRESSED_BYTES,
+	needs_unwrap: ^bool = nil,
 ) -> (res: ERL_NIF_TERM, err: xitdb.Error) {
 	if slot.tag == .None && !slot.full {
 		return ATOM_NIL, nil
 	}
 	if is_container_tag(slot.tag) {
+		if needs_unwrap != nil {
+			needs_unwrap^ = true
+		}
 		tag_u8 := u8(slot.tag)
 		// Return compact {:cursor, tag_id, slot_val}
 		return nif_make_tuple3(
@@ -542,6 +550,9 @@ slot_to_term :: proc(
 					return ATOM_NIL, .Unexpected_Tag
 				}
 				return decoded_term, nil
+			}
+			if needs_unwrap != nil {
+				needs_unwrap^ = true
 			}
 			return nif_make_tuple3(
 				env,
@@ -2013,7 +2024,8 @@ odin_nif_slot_entries :: proc "c" (env: ErlNifEnv, argc: c.int, argv: [^]ERL_NIF
 		return make_xitdb_err(env, .Invalid_Range)
 	}
 	if limit == 0 {
-		return make_ok(env, nif_make_list_from_array(env, nil, 0))
+		empty := nif_make_tuple2(env, ATOM_PLAIN_ENTRIES, nif_make_list_from_array(env, nil, 0))
+		return make_ok(env, empty)
 	}
 
 	handle, ok := acquire_rlock(env, argv[0])
@@ -2030,7 +2042,8 @@ odin_nif_slot_entries :: proc "c" (env: ErlNifEnv, argc: c.int, argv: [^]ERL_NIF
 		return make_err(env, err_reason)
 	}
 	if is_empty {
-		return make_ok(env, nif_make_list_from_array(env, nil, 0))
+		empty := nif_make_tuple2(env, ATOM_PLAIN_ENTRIES, nif_make_list_from_array(env, nil, 0))
+		return make_ok(env, empty)
 	}
 
 	codec_err := ""
@@ -10983,7 +10996,7 @@ decode_container_entries_term :: proc(
 	codec_err: ^string = nil,
 ) -> (res: ERL_NIF_TERM, err: xitdb.Error) {
 	if slot.tag == .None || (is_container_tag(slot.tag) && slot.value == 0) || limit == 0 {
-		return nif_make_list_from_array(env, nil, 0), nil
+		return nif_make_tuple2(env, ATOM_PLAIN_ENTRIES, nif_make_list_from_array(env, nil, 0)), nil
 	}
 
 	cur := xitdb.Read_Cursor{
@@ -11031,6 +11044,7 @@ decode_container_entries_term :: proc(
 	sb_buf: [128]u8 = ---
 	seen: i64 = offset if direct_seek else 0
 	emitted: i64 = 0
+	needs_unwrap := false
 
 	for {
 		if limit > 0 && emitted >= limit {
@@ -11061,9 +11075,9 @@ decode_container_entries_term :: proc(
 					seen += 1
 					continue
 				}
-				k_term = slot_to_term(env, db, key_slot, false, codec_err) or_return
+				k_term = slot_to_term(env, db, key_slot, false, codec_err, MAX_NIF_DECOMPRESSED_BYTES, &needs_unwrap) or_return
 			}
-			val_term := slot_to_term(env, db, val_cur.slot_ptr.slot, false, codec_err) or_return
+			val_term := slot_to_term(env, db, val_cur.slot_ptr.slot, false, codec_err, MAX_NIF_DECOMPRESSED_BYTES, &needs_unwrap) or_return
 			pair := nif_make_tuple2(env, k_term, val_term)
 			push_nif_term(stack_buf[:], &buf_len, &dyn_items, &using_dyn, pair, arena_alloc)
 			emitted += 1
@@ -11071,7 +11085,7 @@ decode_container_entries_term :: proc(
 		} else if is_set {
 			if seen >= offset {
 				key_cur, _ := xitdb.cursor_read_kv_pair_slots(elem_cur) or_return
-				elem_term := slot_to_term(env, db, key_cur.slot_ptr.slot, false, codec_err) or_return
+				elem_term := slot_to_term(env, db, key_cur.slot_ptr.slot, false, codec_err, MAX_NIF_DECOMPRESSED_BYTES, &needs_unwrap) or_return
 				push_nif_term(stack_buf[:], &buf_len, &dyn_items, &using_dyn, elem_term, arena_alloc)
 				emitted += 1
 			}
@@ -11079,7 +11093,7 @@ decode_container_entries_term :: proc(
 		} else {
 			if seen >= offset {
 				elem_slot := xitdb.cursor_slot(elem_cur) or_return
-				elem_term := slot_to_term(env, db, elem_slot, false, codec_err) or_return
+				elem_term := slot_to_term(env, db, elem_slot, false, codec_err, MAX_NIF_DECOMPRESSED_BYTES, &needs_unwrap) or_return
 				push_nif_term(stack_buf[:], &buf_len, &dyn_items, &using_dyn, elem_term, arena_alloc)
 				emitted += 1
 			}
@@ -11087,7 +11101,9 @@ decode_container_entries_term :: proc(
 		}
 	}
 
-	return make_list_from_term_buf(env, stack_buf[:], buf_len, dyn_items, using_dyn), nil
+	list_term := make_list_from_term_buf(env, stack_buf[:], buf_len, dyn_items, using_dyn)
+	tag_atom := ATOM_ENTRIES if needs_unwrap else ATOM_PLAIN_ENTRIES
+	return nif_make_tuple2(env, tag_atom, list_term), nil
 }
 
 MAX_FUSED_CHILD_ENTRIES :: 256
@@ -11103,7 +11119,7 @@ decode_child_container_entries_term :: proc(
 	reusable_it: ^xitdb.Cursor_Iterator = nil,
 ) -> (res: ERL_NIF_TERM, count: i64, exceeded: bool, err: xitdb.Error) {
 	if slot.tag == .None || slot.value == 0 {
-		return nif_make_list_from_array(env, nil, 0), 0, false, nil
+		return nif_make_tuple2(env, ATOM_PLAIN_ENTRIES, nif_make_list_from_array(env, nil, 0)), 0, false, nil
 	}
 	if max_entries <= 0 {
 		return ATOM_NIL, 0, true, nil
@@ -11143,6 +11159,7 @@ decode_child_container_entries_term :: proc(
 	}
 	sb_buf: [128]u8 = ---
 	emitted: i64 = 0
+	needs_unwrap := false
 
 	for {
 		next_maybe := xitdb.cursor_iterator_next(it) or_return
@@ -11162,24 +11179,26 @@ decode_child_container_entries_term :: proc(
 				k_str := read_key_cursor_string(key_cur, sb_buf[:]) or_return
 				k_term = make_binary(env, k_str)
 			} else {
-				k_term = slot_to_term(env, db, key_slot, false, codec_err) or_return
+				k_term = slot_to_term(env, db, key_slot, false, codec_err, MAX_NIF_DECOMPRESSED_BYTES, &needs_unwrap) or_return
 			}
-			val_term := slot_to_term(env, db, val_cur.slot_ptr.slot, false, codec_err) or_return
+			val_term := slot_to_term(env, db, val_cur.slot_ptr.slot, false, codec_err, MAX_NIF_DECOMPRESSED_BYTES, &needs_unwrap) or_return
 			pair := nif_make_tuple2(env, k_term, val_term)
 			push_nif_term(stack_buf[:], &buf_len, &dyn_items, &using_dyn, pair, arena_alloc)
 		} else if is_set {
 			key_cur, _ := xitdb.cursor_read_kv_pair_slots(elem_cur) or_return
-			elem_term := slot_to_term(env, db, key_cur.slot_ptr.slot, false, codec_err) or_return
+			elem_term := slot_to_term(env, db, key_cur.slot_ptr.slot, false, codec_err, MAX_NIF_DECOMPRESSED_BYTES, &needs_unwrap) or_return
 			push_nif_term(stack_buf[:], &buf_len, &dyn_items, &using_dyn, elem_term, arena_alloc)
 		} else {
 			elem_slot := xitdb.cursor_slot(elem_cur) or_return
-			elem_term := slot_to_term(env, db, elem_slot, false, codec_err) or_return
+			elem_term := slot_to_term(env, db, elem_slot, false, codec_err, MAX_NIF_DECOMPRESSED_BYTES, &needs_unwrap) or_return
 			push_nif_term(stack_buf[:], &buf_len, &dyn_items, &using_dyn, elem_term, arena_alloc)
 		}
 		emitted += 1
 	}
 
-	return make_list_from_term_buf(env, stack_buf[:], buf_len, dyn_items, using_dyn), emitted, false, nil
+	list_term := make_list_from_term_buf(env, stack_buf[:], buf_len, dyn_items, using_dyn)
+	tag_atom := ATOM_ENTRIES if needs_unwrap else ATOM_PLAIN_ENTRIES
+	return nif_make_tuple2(env, tag_atom, list_term), emitted, false, nil
 }
 
 // `nif_sorted_map_seek(db_ref, slot_tag_id, slot_val_int, prefix_bin, limit_int)` or

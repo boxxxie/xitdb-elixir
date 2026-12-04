@@ -91,12 +91,12 @@ defmodule Xitdb.NIF do
   @typedoc """
   Entry shape returned by `nif_sorted_map_seek/5,6,7`:
   - `{key_bin, tag_id, slot_val}` for lazy container slots (and oversized/overflow fallback when `decode_children = true`)
-  - `{key_bin, children_list}` for fused container entries when `decode_children = true`
+  - `{key_bin, {:plain_entries, list()} | {:entries, list()}}` for fused container entries when `decode_children = true`
   - `{key_bin, scalar_val}` for scalar values
   """
   @type seek_entry ::
           {binary(), non_neg_integer(), integer()}
-          | {binary(), list()}
+          | {binary(), {:plain_entries, list()} | {:entries, list()}}
           | {binary(), term()}
 
   @doc """

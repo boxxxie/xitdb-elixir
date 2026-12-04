@@ -1767,7 +1767,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
             case Xitdb.NIF.nif_sorted_map_seek(db_ref, tag_id, val, prefix, limit, true, true) do
               {:ok, entries, _next} ->
                 Enum.map(entries, fn
-                  {term, postings} when is_list(postings) ->
+                  {term, {kind, _} = postings} when kind in [:plain_entries, :entries] ->
                     {term, Xitdb.Cursor.unwrap_nif_entries(db_ref, postings, moment)}
 
                   {term, p_tag_id, p_val} when is_integer(p_tag_id) and is_integer(p_val) ->
@@ -1845,7 +1845,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       mid = div(low + high, 2)
 
       case Xitdb.NIF.nif_slot_entries(terms.db_ref, terms.tag_id, terms.value, mid, 1) do
-        {:ok, [{key, _}]} ->
+        {:ok, {_kind, [{key, _}]}} ->
           if key < prefix do
             find_prefix_start_index(terms, prefix, mid + 1, high)
           else
@@ -1871,10 +1871,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                idx,
                min(limit, 32)
              ) do
-          {:ok, []} ->
+          {:ok, {_kind, []}} ->
             nil
 
-          {:ok, chunk} ->
+          {:ok, {_kind, chunk}} ->
             {chunk, idx + length(chunk)}
 
           {:error, reason} ->
@@ -1890,8 +1890,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
             {:cursor, c_tag_id, c_val} ->
               decode_slot_entries!(terms.db_ref, c_tag_id, c_val, terms.moment)
 
-            list when is_list(list) ->
-              Xitdb.Cursor.unwrap_nif_entries(terms.db_ref, list, terms.moment)
+            {kind, _} = tagged when kind in [:plain_entries, :entries] ->
+              Xitdb.Cursor.unwrap_nif_entries(terms.db_ref, tagged, terms.moment)
 
             _other ->
               []

@@ -114,10 +114,14 @@ defmodule Xitdb.Ash.SearchNifTest do
     assert {:ok, [{"k1", 12, k1_val}, {"k2", 13, k2_val}], nil} =
              Xitdb.NIF.nif_sorted_map_seek(c_btree.db_ref, c_btree.tag_id, c_btree.value, "k", 10)
 
-    assert {:ok, k1_entries} = Xitdb.NIF.nif_slot_entries(c_btree.db_ref, 12, k1_val, 0, -1)
+    assert {:ok, {:plain_entries, k1_entries}} =
+             Xitdb.NIF.nif_slot_entries(c_btree.db_ref, 12, k1_val, 0, -1)
+
     assert Enum.sort(k1_entries) == [{"a", 10}, {"b", 20}]
 
-    assert {:ok, k2_entries} = Xitdb.NIF.nif_slot_entries(c_btree.db_ref, 13, k2_val, 0, -1)
+    assert {:ok, {:plain_entries, k2_entries}} =
+             Xitdb.NIF.nif_slot_entries(c_btree.db_ref, 13, k2_val, 0, -1)
+
     assert Enum.sort(k2_entries) == ["doc_1", "doc_2"]
 
     assert {:ok, [{"s1", 42}, {"s2", "hello"}, {"s3", 3.5}, {"s4", true}], nil} =
@@ -368,9 +372,9 @@ defmodule Xitdb.Ash.SearchNifTest do
              )
 
     assert [
-             {"k10", k10_members},
-             {"k11", k11_postings},
-             {"k12", []},
+             {"k10", {:plain_entries, k10_members}},
+             {"k11", {:plain_entries, k11_postings}},
+             {"k12", {:plain_entries, []}},
              {"k20", 99}
            ] = fused_prefix
 
@@ -468,7 +472,7 @@ defmodule Xitdb.Ash.SearchNifTest do
            }
 
     # Key > 128 bytes in both outer sorted_map and inner counted_map
-    assert {:ok, [{^long_key, [{^long_child_key, ^large_bytes}]}], nil} =
+    assert {:ok, [{^long_key, {:plain_entries, [{^long_child_key, ^large_bytes}]}}], nil} =
              Xitdb.NIF.nif_sorted_map_seek(
                db.db_ref,
                btree.tag_id,
@@ -490,11 +494,15 @@ defmodule Xitdb.Ash.SearchNifTest do
                false
              )
 
-    assert {:ok, [{^long_child_key, ^large_bytes}]} =
+    assert {:ok, {:plain_entries, [{^long_child_key, ^large_bytes}]}} =
              Xitdb.NIF.nif_slot_entries(db.db_ref, child_tag_id, child_val, 0, -1)
 
     # Child containers > 32 entries exercising stack_buf -> dyn_items spillover and cleanup
-    assert {:ok, [{"spill_map", decoded_map_list}, {"spill_set", decoded_set_list}], nil} =
+    assert {:ok,
+            [
+              {"spill_map", {:plain_entries, decoded_map_list}},
+              {"spill_set", {:plain_entries, decoded_set_list}}
+            ], nil} =
              Xitdb.NIF.nif_sorted_map_seek(
                db.db_ref,
                btree.tag_id,
@@ -646,9 +654,9 @@ defmodule Xitdb.Ash.SearchNifTest do
     nested_hex = Base.encode16("c_nested", case: :lower)
 
     assert [
-             {^small_hex, decoded_small},
+             {^small_hex, {:plain_entries, decoded_small}},
              {^large_hex, set_tag_id, set_val},
-             {^nested_hex, [{:cursor, _, _}]}
+             {^nested_hex, {:entries, [{:cursor, _, _}]}}
            ] = seek_entries
 
     assert Enum.sort(decoded_small) == Enum.sort(small_members)
@@ -714,7 +722,7 @@ defmodule Xitdb.Ash.SearchNifTest do
     assert [{%Xitdb.Cursor{}, %Xitdb.Cursor{}}, {10, %Xitdb.Cursor{}}] =
              Xitdb.Cursor.unwrap_nif_entries(
                db.db_ref,
-               [{cur_tuple, cur_tuple}, {10, cur_tuple}],
+               {:entries, [{cur_tuple, cur_tuple}, {10, cur_tuple}]},
                -1
              )
 
@@ -794,11 +802,11 @@ defmodule Xitdb.Ash.SearchNifTest do
     # 6th key has remaining budget = 24, overflows during uncounted Hash_Map iteration,
     # charges total_fused >= 1024, and falls back to a compact 3-tuple.
     assert [
-             {"t_1", l1},
-             {"t_2", l2},
-             {"t_3", l3},
-             {"t_4", l4},
-             {"t_5", l5},
+             {"t_1", {:plain_entries, l1}},
+             {"t_2", {:plain_entries, l2}},
+             {"t_3", {:plain_entries, l3}},
+             {"t_4", {:plain_entries, l4}},
+             {"t_5", {:plain_entries, l5}},
              {"t_6", tag_id, val}
            ] = seek_entries
 

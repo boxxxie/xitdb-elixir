@@ -1,18 +1,18 @@
 # Implementation Plan: Zero-Overhead Engine Architecture for Mutation Testability
 
 ## Phase 1: `Xitdb.Cursor` + Odin NIF `:plain_entries` & `AccessAnalyzer` Extraction
-- [ ] Task: Push scalar-only entry detection into Odin NIF (`native/xitdb_nif.odin`)
-    - [ ] Audit all NIF entry-list builders in `native/xitdb_nif.odin` and track a 1-bit `needs_unwrap` flag during single-pass Erlang term construction.
-    - [ ] Return `{:plain_entries, entries}` vs `{:entries, entries}` from the NIF while preserving `defer free_all(context.temp_allocator)`.
-    - [ ] Update `Xitdb.Cursor.unwrap_nif_entries/3` to pattern-match `{:plain_entries, entries}` / `{:entries, entries}` and delete `entries_need_unwrap?/1`.
-    - [ ] Verify `odin check native -no-entry-point -collection:xitdb=native/xitdb-odin/xitdb` and `mix test`.
-- [ ] Task: Extract `Xitdb.Cursor.AccessAnalyzer` (`lib/xitdb/cursor/access_analyzer.ex`)
-    - [ ] Move `BeamTracer`, `check_stream`, `classify_erl_eval_clauses`, `valid_pop_tail?`, and `Kernel` closure classification out of `lib/xitdb/cursor.ex` into `Xitdb.Cursor.AccessAnalyzer`.
-    - [ ] Preserve `@on_load` registration and `:persistent_term` caching with zero extra runtime overhead.
-    - [ ] Write focused unit tests in `test/xitdb/cursor/access_analyzer_test.exs` asserting exact `:blind_write | :blind_pop | :traverse | :needs_current` classifications across compiled BEAM and `erl_eval` closures.
-- [ ] Task: Verify Phase 1 with `mix muex` on `cursor.ex` + `access_analyzer.ex` and `mix precommit`
-    - [ ] Run `mix muex --files "lib/xitdb/cursor.ex,lib/xitdb/cursor/access_analyzer.ex" --mirror native` and confirm `>= 75%` score.
-    - [ ] Run `mix precommit`.
+- [x] Task: Push scalar-only entry detection into Odin NIF (`native/xitdb_nif.odin`)
+    - [x] Audit all NIF entry-list builders in `native/xitdb_nif.odin` and track a 1-bit `needs_unwrap` flag during single-pass Erlang term construction.
+    - [x] Return `{:plain_entries, entries}` vs `{:entries, entries}` from the NIF while preserving `defer free_all(context.temp_allocator)`.
+    - [x] Update `Xitdb.Cursor.unwrap_nif_entries/3` to pattern-match `{:plain_entries, entries}` / `{:entries, entries}` and delete `entries_need_unwrap?/1`.
+    - [x] Verify `odin check native -no-entry-point -collection:xitdb=native/xitdb-odin/xitdb` and `mix test`.
+- [x] Task: Extract `Xitdb.Cursor.AccessAnalyzer` (`lib/xitdb/cursor/access_analyzer.ex`)
+    - [x] Move `BeamTracer`, `check_stream`, `classify_erl_eval_clauses`, `valid_pop_tail?`, and `Kernel` closure classification out of `lib/xitdb/cursor.ex` into `Xitdb.Cursor.AccessAnalyzer`.
+    - [x] Preserve `@on_load` registration and `:persistent_term` caching with zero extra runtime overhead.
+    - [x] Write focused unit tests in `test/xitdb/cursor/access_analyzer_test.exs` asserting exact `:blind_write | :blind_pop | :traverse | :needs_current` classifications across compiled BEAM and `erl_eval` closures.
+- [x] Task: Verify Phase 1 with `mix muex` on `cursor.ex` + `access_analyzer.ex` and `mix precommit`
+    - [x] Run `mix muex --files "lib/xitdb/cursor.ex,lib/xitdb/cursor/access_analyzer.ex" --mirror native` and confirm `>= 75%` score.
+    - [x] Run `mix precommit`.
 
 ## Phase 2: Authoritative Bulk Prefetching & Telemetry Hardening in `Xitdb.Ash.Mutator`
 - [ ] Task: Make `prefetch_bulk_lookups` authoritative for bulk create/upsert batches

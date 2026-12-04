@@ -2312,7 +2312,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           {decode_btree_key(hex_key),
            Xitdb.Cursor.from_nif_tuple(btree.db_ref, slot_tuple, btree.moment)}
 
-        {hex_key, ids} when is_list(ids) ->
+        {hex_key, {kind, _} = ids} when kind in [:plain_entries, :entries] ->
           {decode_btree_key(hex_key),
            Xitdb.Cursor.unwrap_nif_entries(btree.db_ref, ids, btree.moment)}
 

@@ -17,37 +17,15 @@ defmodule Xitdb.Cursor do
   """
 
   @behaviour Access
-  @on_load :register_beam_tracer
 
-  defmodule BeamTracer do
-    @moduledoc false
-    def trace({:on_module, bytecode, _}, %Macro.Env{module: mod}) when is_binary(bytecode) do
-      if :binary.match(bytecode, "Elixir.Access") != :nomatch do
-        :persistent_term.put({Xitdb.Cursor, :bytecode, mod}, bytecode)
-      end
-
-      :ok
-    end
-
-    def trace(_event, _env), do: :ok
-
-    def register do
-      :global.trans({__MODULE__, :register_tracer}, fn ->
-        tracers = Code.get_compiler_option(:tracers)
-
-        if __MODULE__ not in tracers do
-          Code.put_compiler_option(:tracers, [__MODULE__ | tracers])
-        end
-
-        :ok
-      end)
-    end
-  end
-
-  BeamTracer.register()
+  alias Xitdb.Cursor.AccessAnalyzer
+  alias Xitdb.{NIF, Selector, TxCompiler}
 
   @doc false
-  def register_beam_tracer, do: BeamTracer.register()
+  def register_beam_tracer, do: AccessAnalyzer.register_beam_tracer()
+
+  @doc false
+  def disassemble_fun_map(bin), do: AccessAnalyzer.disassemble_fun_map(bin)
 
   @compile {:inline,
             tag_atom_for: 1,
@@ -58,8 +36,6 @@ defmodule Xitdb.Cursor do
             from_nif_tuple: 4,
             handle_fetch_result: 2,
             format_step_fast: 2}
-
-  alias Xitdb.{NIF, Selector, TxCompiler}
 
   @enforce_keys [:db_ref, :tag, :tag_id, :value]
   defstruct [
@@ -177,33 +153,19 @@ defmodule Xitdb.Cursor do
   def unwrap_nif_value(_db_ref, scalar, _moment, _path_steps), do: scalar
 
   @doc false
-  def unwrap_nif_entries(db_ref, entries, moment) when is_list(entries) do
-    if entries_need_unwrap?(entries) do
-      Enum.map(entries, fn
-        {k, v} ->
-          {unwrap_nif_value(db_ref, k, moment, []), unwrap_nif_value(db_ref, v, moment, [])}
-
-        item ->
-          unwrap_nif_value(db_ref, item, moment, [])
-      end)
-    else
-      entries
-    end
+  def unwrap_nif_entries(_db_ref, {:plain_entries, entries}, _moment) when is_list(entries) do
+    entries
   end
 
-  defp entries_need_unwrap?([]), do: false
+  def unwrap_nif_entries(db_ref, {:entries, entries}, moment) when is_list(entries) do
+    Enum.map(entries, fn
+      {k, v} ->
+        {unwrap_nif_value(db_ref, k, moment, []), unwrap_nif_value(db_ref, v, moment, [])}
 
-  defp entries_need_unwrap?([item | rest])
-       when is_binary(item) or is_number(item) or is_boolean(item) or is_nil(item) do
-    entries_need_unwrap?(rest)
+      item ->
+        unwrap_nif_value(db_ref, item, moment, [])
+    end)
   end
-
-  defp entries_need_unwrap?([{k, v} | rest])
-       when is_binary(k) and (is_binary(v) or is_number(v) or is_boolean(v) or is_nil(v)) do
-    entries_need_unwrap?(rest)
-  end
-
-  defp entries_need_unwrap?(_), do: true
 
   # ============================================================================
   # Access Behaviour (`cursor["key"]`, `cursor[idx]`, `get_in`, `put_in`, `pop_in`)
@@ -892,7 +854,7 @@ defmodule Xitdb.Cursor do
           if cursor.tx_mode and is_binary(key) and
                cursor.tag in [:hash_map, :counted_hash_map, :sorted_map] and
                (cursor.value != 0 or cursor.tag_id == -1 or cursor.fork_aliases != []) do
-            case classify_access_fun(fun) do
+            case AccessAnalyzer.classify(fun) do
               :blind_write ->
                 fun.(nil)
 
@@ -1073,509 +1035,6 @@ defmodule Xitdb.Cursor do
         end
     end
   end
-
-  defp classify_access_fun(fun) do
-    {:module, mod} = :erlang.fun_info(fun, :module)
-
-    if mod == :erl_eval do
-      classify_erl_eval_access_fun(fun)
-    else
-      {:name, name} = :erlang.fun_info(fun, :name)
-
-      case :persistent_term.get({__MODULE__, :fun_class, mod, name}, nil) do
-        nil -> classify_and_cache_access_fun(mod, name, fun)
-        :kernel_next_key -> classify_kernel_next_key_fun(fun)
-        class -> class
-      end
-    end
-  end
-
-  defp classify_and_cache_access_fun(Kernel, name, fun) do
-    name_str = Atom.to_string(name)
-
-    class =
-      cond do
-        String.starts_with?(name_str, "-put_in/3-") -> :blind_write
-        String.starts_with?(name_str, "-update_in/3-") -> :needs_current
-        String.starts_with?(name_str, "-get_and_update_in/3-") -> :kernel_next_key
-        String.starts_with?(name_str, "-pop_in_data/") -> :kernel_next_key
-        true -> :needs_current
-      end
-
-    :persistent_term.put({__MODULE__, :fun_class, Kernel, name}, class)
-
-    if class == :kernel_next_key do
-      classify_kernel_next_key_fun(fun)
-    else
-      class
-    end
-  end
-
-  defp classify_and_cache_access_fun(mod, name, fun) do
-    if :erlang.fun_info(fun, :type) == {:type, :local} and
-         String.starts_with?(Atom.to_string(name), "-") do
-      fun_map = build_fun_map(mod)
-
-      Enum.each(fun_map, fn {fname, fclass} ->
-        :persistent_term.put({__MODULE__, :fun_class, mod, fname}, fclass)
-      end)
-
-      case Map.fetch(fun_map, name) do
-        {:ok, class} ->
-          class
-
-        :error ->
-          :persistent_term.put({__MODULE__, :fun_class, mod, name}, :needs_current)
-          :needs_current
-      end
-    else
-      :persistent_term.put({__MODULE__, :fun_class, mod, name}, :needs_current)
-      :needs_current
-    end
-  end
-
-  defp classify_kernel_next_key_fun(fun) do
-    case :erlang.fun_info(fun, :env) do
-      {:env, [_inner, [next_k | _]]}
-      when is_binary(next_k) or is_atom(next_k) or is_integer(next_k) ->
-        :traverse
-
-      {:env, [[next_k | _]]}
-      when is_binary(next_k) or is_atom(next_k) or is_integer(next_k) ->
-        :traverse
-
-      _ ->
-        :needs_current
-    end
-  end
-
-  defp classify_erl_eval_access_fun(fun) do
-    with {:env, [env_tuple]} when is_tuple(env_tuple) and tuple_size(env_tuple) >= 1 <-
-           :erlang.fun_info(fun, :env),
-         clauses when is_list(clauses) <- elem(env_tuple, tuple_size(env_tuple) - 1) do
-      classify_erl_eval_clauses(clauses)
-    else
-      _ -> :needs_current
-    end
-  end
-
-  defp classify_erl_eval_clauses([{:clause, _, [{:var, _, :_}], [], _body}]), do: :blind_write
-
-  defp classify_erl_eval_clauses([
-         {:clause, _, [{:var, _, arg_var}], [],
-          [
-            {:call, _, {:remote, _, {:atom, _, Access}, {:atom, _, :get_and_update}},
-             [{:var, _, arg_var}, key_ast, inner_fun]}
-          ]}
-       ])
-       when is_atom(arg_var) do
-    if erl_eval_uses_var?(key_ast, arg_var) or erl_eval_uses_var?(inner_fun, arg_var) do
-      :needs_current
-    else
-      :traverse
-    end
-  end
-
-  defp classify_erl_eval_clauses([
-         {:clause, _, [{:var, _, arg_var}], [],
-          [
-            {:case, _, {:var, _, arg_var},
-             [
-               {:clause, _, [{:atom, _, nil}], [], [{:atom, _, :pop}]},
-               {:clause, _, [{:var, _, h_var}], [],
-                [
-                  {:call, _, {:remote, _, {:atom, _, Access}, {:atom, _, :pop}},
-                   [{:var, _, h_var}, key_ast]}
-                ]}
-             ]}
-          ]}
-       ])
-       when is_atom(arg_var) and is_atom(h_var) do
-    if erl_eval_uses_var?(key_ast, arg_var) or erl_eval_uses_var?(key_ast, h_var) do
-      :needs_current
-    else
-      :traverse
-    end
-  end
-
-  defp classify_erl_eval_clauses([{:clause, _, [{:var, _, arg_var}], [], body}])
-       when is_atom(arg_var) do
-    if erl_eval_uses_var?(body, arg_var), do: :needs_current, else: :blind_write
-  end
-
-  defp classify_erl_eval_clauses(_clauses), do: :needs_current
-
-  defp erl_eval_uses_var?({:var, _line, name}, target), do: name == target
-
-  defp erl_eval_uses_var?({:clause, _line, head_patterns, guards, body}, target) do
-    if erl_eval_uses_var?(head_patterns, target) do
-      false
-    else
-      erl_eval_uses_var?(guards, target) or erl_eval_uses_var?(body, target)
-    end
-  end
-
-  defp erl_eval_uses_var?(tuple, target) when is_tuple(tuple) do
-    tuple |> Tuple.to_list() |> Enum.any?(&erl_eval_uses_var?(&1, target))
-  end
-
-  defp erl_eval_uses_var?(list, target) when is_list(list) do
-    Enum.any?(list, &erl_eval_uses_var?(&1, target))
-  end
-
-  defp erl_eval_uses_var?(_other, _target), do: false
-
-  @doc false
-  def disassemble_fun_map(bin) when is_binary(bin) do
-    {:beam_file, _, _, _, _, funcs} = :beam_disasm.file(bin)
-
-    for {:function, fname, _arity, _entry, instrs} <- funcs,
-        String.starts_with?(Atom.to_string(fname), "-"),
-        into: %{} do
-      {fname, classify_fun_instrs(instrs)}
-    end
-  end
-
-  defp build_fun_map(mod) do
-    case :persistent_term.get({__MODULE__, :fun_map, mod}, nil) do
-      %{} = cached ->
-        cached
-
-      nil ->
-        bin =
-          case :persistent_term.get({__MODULE__, :bytecode, mod}, nil) do
-            b when is_binary(b) ->
-              :persistent_term.erase({__MODULE__, :bytecode, mod})
-              b
-
-            nil ->
-              case :code.get_object_code(mod) do
-                {^mod, b, _} when is_binary(b) -> b
-                _ -> nil
-              end
-          end
-
-        if is_binary(bin) do
-          fun_map = disassemble_fun_map(bin)
-          :persistent_term.put({__MODULE__, :fun_map, mod}, fun_map)
-          fun_map
-        else
-          %{}
-        end
-    end
-  end
-
-  defp classify_fun_instrs(instrs) do
-    after_entry =
-      instrs
-      |> Enum.drop_while(&(not match?({:func_info, _, _, _}, &1)))
-      |> Enum.drop(1)
-
-    cond do
-      intermediate_get_and_update?(after_entry) -> :traverse
-      intermediate_pop?(after_entry) -> :traverse
-      not x0_read_before_kill?(after_entry) -> :blind_write
-      true -> :needs_current
-    end
-  end
-
-  defp intermediate_get_and_update?(instrs) do
-    Enum.any?(instrs, &match?({:call_ext_only, 3, {:extfunc, Access, :get_and_update, 3}}, &1)) and
-      Enum.all?(instrs, fn
-        {:label, _} -> true
-        {:line, _} -> true
-        {:test_heap, _, _} -> true
-        {:make_fun3, _, _, _, {:x, 2}, {:list, env}} -> not uses_x0?(env)
-        {:move, src, dst} when dst in [{:x, 1}, {:x, 2}] -> not uses_x0?(src)
-        {:bs_create_bin, {:f, 0}, _, _, _, {:x, 1}, {:list, segs}} -> not uses_x0?(segs)
-        {:call_ext_only, 3, {:extfunc, Access, :get_and_update, 3}} -> true
-        _ -> false
-      end)
-  end
-
-  defp intermediate_pop?(instrs) do
-    no_lines =
-      instrs
-      |> Enum.reject(&match?({:line, _}, &1))
-      |> Enum.drop_while(&match?({:label, _}, &1))
-
-    case no_lines do
-      [
-        {:test, :is_eq_exact, {:f, fail_lbl}, [x: 0, atom: nil]},
-        {:move, {:atom, :pop}, {:x, 0}},
-        :return,
-        {:label, fail_lbl} | tail
-      ] ->
-        valid_pop_tail?(tail)
-
-      _ ->
-        false
-    end
-  end
-
-  defp valid_pop_tail?([{:call_ext_only, 2, {:extfunc, Access, :pop, 2}}]), do: true
-
-  defp valid_pop_tail?([{:label, _} | rest]), do: valid_pop_tail?(rest)
-  defp valid_pop_tail?([{:test_heap, _, _} | rest]), do: valid_pop_tail?(rest)
-
-  defp valid_pop_tail?([{:move, src, {:x, 1}} | rest]) do
-    not uses_x0?(src) and valid_pop_tail?(rest)
-  end
-
-  defp valid_pop_tail?([{:bs_create_bin, {:f, 0}, _, _, _, {:x, 1}, {:list, segs}} | rest]) do
-    not uses_x0?(segs) and valid_pop_tail?(rest)
-  end
-
-  defp valid_pop_tail?(_other), do: false
-
-  defp x0_read_before_kill?(instrs) do
-    labels = build_label_map(instrs, [])
-    check_stream(instrs, labels, MapSet.new())
-  end
-
-  defp build_label_map([], acc), do: Map.new(acc)
-
-  defp build_label_map([{:label, lbl} | rest], acc) do
-    build_label_map(rest, [{lbl, rest} | acc])
-  end
-
-  defp build_label_map([_ | rest], acc), do: build_label_map(rest, acc)
-
-  defp check_stream([], _labels, _visited), do: false
-
-  defp check_stream([instr | rest], labels, visited) do
-    case instr do
-      {:label, lbl} ->
-        if MapSet.member?(visited, lbl) do
-          false
-        else
-          check_stream(rest, labels, MapSet.put(visited, lbl))
-        end
-
-      {:line, _} ->
-        check_stream(rest, labels, visited)
-
-      {:allocate, _, 0} ->
-        false
-
-      {:allocate_heap, _, _, 0} ->
-        false
-
-      {:test_heap, _, 0} ->
-        false
-
-      {:allocate, _, _} ->
-        check_stream(rest, labels, visited)
-
-      {:allocate_heap, _, _, _} ->
-        check_stream(rest, labels, visited)
-
-      {:test_heap, _, _} ->
-        check_stream(rest, labels, visited)
-
-      {:init_yregs, _} ->
-        check_stream(rest, labels, visited)
-
-      {:move, src, dst} ->
-        cond do
-          uses_x0?(src) -> true
-          dst == {:x, 0} -> false
-          true -> check_stream(rest, labels, visited)
-        end
-
-      {:put_tuple2, dst, {:list, elems}} ->
-        cond do
-          uses_x0?(elems) -> true
-          dst == {:x, 0} -> false
-          true -> check_stream(rest, labels, visited)
-        end
-
-      {:put_list, hd_src, tl_src, dst} ->
-        cond do
-          uses_x0?(hd_src) or uses_x0?(tl_src) -> true
-          dst == {:x, 0} -> false
-          true -> check_stream(rest, labels, visited)
-        end
-
-      {:put_map_assoc, {:f, fail}, map_src, dst, _live, {:list, pairs}} ->
-        check_map_write_op(fail, map_src, pairs, dst, rest, labels, visited)
-
-      {:put_map_exact, {:f, fail}, map_src, dst, _live, {:list, pairs}} ->
-        check_map_write_op(fail, map_src, pairs, dst, rest, labels, visited)
-
-      {:get_map_elements, {:f, fail}, map_src, {:list, pairs}} ->
-        if uses_x0?(map_src) or map_get_reads_x0?(pairs) do
-          true
-        else
-          check_label(fail, labels, visited) or
-            (not map_get_writes_x0?(pairs) and check_stream(rest, labels, visited))
-        end
-
-      {:get_tuple_element, src, _idx, dst} ->
-        cond do
-          uses_x0?(src) -> true
-          dst == {:x, 0} -> false
-          true -> check_stream(rest, labels, visited)
-        end
-
-      {:get_hd, src, dst} ->
-        cond do
-          uses_x0?(src) -> true
-          dst == {:x, 0} -> false
-          true -> check_stream(rest, labels, visited)
-        end
-
-      {:get_tl, src, dst} ->
-        cond do
-          uses_x0?(src) -> true
-          dst == {:x, 0} -> false
-          true -> check_stream(rest, labels, visited)
-        end
-
-      {:bs_create_bin, {:f, fail}, _alloc, _live, _unit, dst, {:list, segs}} ->
-        if uses_x0?(segs) do
-          true
-        else
-          check_label(fail, labels, visited) or
-            (dst != {:x, 0} and check_stream(rest, labels, visited))
-        end
-
-      {:bif, _op, :nofail, args, dst} ->
-        cond do
-          uses_x0?(args) -> true
-          dst == {:x, 0} -> false
-          true -> check_stream(rest, labels, visited)
-        end
-
-      {:bif, _op, {:f, fail}, args, dst} ->
-        if uses_x0?(args) do
-          true
-        else
-          check_label(fail, labels, visited) or
-            (dst != {:x, 0} and check_stream(rest, labels, visited))
-        end
-
-      {:gc_bif, _op, {:f, fail}, _live, args, dst} ->
-        if uses_x0?(args) do
-          true
-        else
-          check_label(fail, labels, visited) or
-            (dst != {:x, 0} and check_stream(rest, labels, visited))
-        end
-
-      {:make_fun3, _, _, _, dst, {:list, env}} ->
-        cond do
-          uses_x0?(env) -> true
-          dst == {:x, 0} -> false
-          true -> check_stream(rest, labels, visited)
-        end
-
-      {:test, _op, {:f, fail}, args} ->
-        if uses_x0?(args) do
-          true
-        else
-          check_label(fail, labels, visited) or check_stream(rest, labels, visited)
-        end
-
-      {:test, _op, {:f, fail}, _live, args, dst} ->
-        if uses_x0?(args) do
-          true
-        else
-          check_label(fail, labels, visited) or
-            (dst != {:x, 0} and check_stream(rest, labels, visited))
-        end
-
-      {:select_val, src, {:f, fail}, {:list, pairs}} ->
-        if uses_x0?(src) do
-          true
-        else
-          check_label(fail, labels, visited) or check_select_pairs(pairs, labels, visited)
-        end
-
-      {:select_tuple_arity, src, {:f, fail}, {:list, pairs}} ->
-        if uses_x0?(src) do
-          true
-        else
-          check_label(fail, labels, visited) or check_select_pairs(pairs, labels, visited)
-        end
-
-      {:jump, {:f, lbl}} ->
-        check_label(lbl, labels, visited)
-
-      {:call, arity, _} ->
-        arity > 0
-
-      {:call_only, arity, _} ->
-        arity > 0
-
-      {:call_last, arity, _, _} ->
-        arity > 0
-
-      {:call_ext, arity, _} ->
-        arity > 0
-
-      {:call_ext_only, arity, _} ->
-        arity > 0
-
-      {:call_ext_last, arity, _, _} ->
-        arity > 0
-
-      :return ->
-        true
-
-      _ ->
-        true
-    end
-  end
-
-  defp check_map_write_op(fail, map_src, pairs, dst, rest, labels, visited) do
-    if uses_x0?(map_src) or uses_x0?(pairs) do
-      true
-    else
-      check_label(fail, labels, visited) or
-        (dst != {:x, 0} and check_stream(rest, labels, visited))
-    end
-  end
-
-  defp check_select_pairs([], _labels, _visited), do: false
-
-  defp check_select_pairs([_val, {:f, lbl} | rest], labels, visited) do
-    check_label(lbl, labels, visited) or check_select_pairs(rest, labels, visited)
-  end
-
-  defp check_select_pairs(_other, _labels, _visited), do: true
-
-  defp map_get_reads_x0?([]), do: false
-  defp map_get_reads_x0?([k, _dst | rest]), do: uses_x0?(k) or map_get_reads_x0?(rest)
-  defp map_get_reads_x0?(_), do: true
-
-  defp map_get_writes_x0?([]), do: false
-  defp map_get_writes_x0?([_k, {:x, 0} | _rest]), do: true
-  defp map_get_writes_x0?([_k, _dst | rest]), do: map_get_writes_x0?(rest)
-  defp map_get_writes_x0?(_), do: false
-
-  defp check_label(0, _labels, _visited), do: false
-
-  defp check_label(lbl, labels, visited) do
-    if MapSet.member?(visited, lbl) do
-      false
-    else
-      case Map.fetch(labels, lbl) do
-        {:ok, stream} -> check_stream(stream, labels, MapSet.put(visited, lbl))
-        :error -> true
-      end
-    end
-  end
-
-  defp uses_x0?({:x, 0}), do: true
-  defp uses_x0?({:tr, {:x, 0}, _}), do: true
-  defp uses_x0?(list) when is_list(list), do: Enum.any?(list, &uses_x0?/1)
-
-  defp uses_x0?(tuple) when is_tuple(tuple) do
-    tuple |> Tuple.to_list() |> Enum.any?(&uses_x0?/1)
-  end
-
-  defp uses_x0?(_), do: false
 
   defp contains_virtual_cursor?(term)
        when is_nil(term) or is_binary(term) or is_number(term) or is_boolean(term) or
@@ -2970,10 +2429,10 @@ defimpl Enumerable, for: Xitdb.Cursor do
          fun
        ) do
     case NIF.nif_slot_entries(db_ref, tag_id, val, offset, chunk_size) do
-      {:ok, []} ->
+      {:ok, {_kind, []}} ->
         {:done, acc}
 
-      {:ok, raw_chunk} ->
+      {:ok, {_kind, raw_chunk}} ->
         chunk_len = length(raw_chunk)
         next_size = if chunk_len < chunk_size, do: 0, else: next_chunk_size(chunk_size)
 
