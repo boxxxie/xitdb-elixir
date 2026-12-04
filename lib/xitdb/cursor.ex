@@ -17,7 +17,6 @@ defmodule Xitdb.Cursor do
   """
 
   @behaviour Access
-  @on_load :register_beam_tracer
 
   alias Xitdb.Cursor.AccessAnalyzer
   alias Xitdb.{NIF, Selector, TxCompiler}
