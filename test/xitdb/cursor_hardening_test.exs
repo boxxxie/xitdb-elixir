@@ -302,4 +302,48 @@ defmodule Xitdb.CursorHardeningTest do
     assert snap["case_val"] == "two"
     assert snap["int_val"] == 2
   end
+
+  test "tx_mode negative indices on disk & staged lists, extended list count, and out-of-bounds insert_at/delete_at" do
+    db =
+      Xitdb.open!(backend: :memory)
+      |> Xitdb.transact!(%{
+        "arr" => [10, 20, 30],
+        "ext" => [%{"x" => 1}],
+        "larr" => Xitdb.linked_list(["p", "q"])
+      })
+
+    on_exit(fn -> Xitdb.close(db) end)
+
+    db =
+      Xitdb.transact!(db, fn root ->
+        # Negative indices on persisted list in tx_mode (kills L465)
+        assert root["arr"][-1] == 30
+        assert root["arr"][-3] == 10
+        assert root["arr"][-4] == nil
+
+        # Negative indices on staged ancestor list override (kills L722)
+        root = put_in(root["staged_list"], [100, 200, 300])
+        assert root["staged_list"][-1] == 300
+        assert root["staged_list"][-3] == 100
+        assert root["staged_list"][-4] == nil
+
+        root
+      end)
+
+    snap = Xitdb.db(db)
+    assert Xitdb.materialize(snap["staged_list"]) == [100, 200, 300]
+
+    # Out-of-bounds insert_at / delete_at are ignored in staged materialize preview (kills L1911, L1915)
+    assert {:error, %Xitdb.Error{}} =
+             Xitdb.transact(db, fn root ->
+               root = Xitdb.insert_at(root, ".larr", -1, "bad-neg")
+               root = Xitdb.insert_at(root, ".larr", 99, "bad-hi")
+               root = Xitdb.delete_at(root, ".larr", -1)
+               root = Xitdb.delete_at(root, ".larr", 99)
+               assert Xitdb.materialize(root["larr"]) == ["p", "q"]
+               root
+             end)
+
+    assert Xitdb.materialize(Xitdb.db(db)["larr"]) == ["p", "q"]
+  end
 end

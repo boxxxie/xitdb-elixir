@@ -53,6 +53,22 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
+    defmodule SimpleExternalRes do
+      use Ash.Resource,
+        domain: nil,
+        data_layer: Ash.DataLayer.Simple,
+        validate_domain_inclusion?: false
+
+      attributes do
+        integer_primary_key(:id)
+        attribute(:name, :string, public?: true)
+      end
+
+      actions do
+        defaults([:read])
+      end
+    end
+
     defmodule Tag do
       use Ash.Resource,
         domain: Xitdb.Ash.QueryTest.Domain,
@@ -2123,22 +2139,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
 
       test "preresolve_unrelated_exists leaves non-Xitdb data_layer resources untouched (kills L1635)" do
-        defmodule SimpleExternalRes do
-          use Ash.Resource,
-            domain: nil,
-            data_layer: Ash.DataLayer.Simple,
-            validate_domain_inclusion?: false
-
-          attributes do
-            integer_primary_key(:id)
-            attribute(:name, :string, public?: true)
-          end
-
-          actions do
-            defaults([:read])
-          end
-        end
-
         _orgs = seed_orgs!()
         db = PrimaryStore.current_db()
 
@@ -2262,15 +2262,29 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         assert {:ok, [%{id: 2}], %{narrowing_strategy: :secondary_index, candidate_count: 1}} =
                  Xitdb.Ash.Query.execute_with_stats(db, eq_range_dl, Org)
 
-        # Out-of-i64 integer bound falls back gracefully rather than failing index encoding
+        # Out-of-i64 integer bounds (both @max_i64 + 1 and @min_i64 / @min_i64 - 1) fall back cleanly (kills L865)
         big_i64 = 9_223_372_036_854_775_808
+        min_i64 = -9_223_372_036_854_775_808
+        below_min_i64 = min_i64 - 1
 
         assert [1, 2, 3, 4] ==
                  Org
-                 |> Ash.Query.filter(score < ^big_i64)
+                 |> Ash.Query.filter(
+                   score < ^big_i64 and score > ^below_min_i64 and score >= ^min_i64
+                 )
                  |> Ash.Query.sort(id: :asc)
                  |> Ash.read!()
                  |> Enum.map(& &1.id)
+
+        {:ok, min_bound_dl} =
+          Org
+          |> Ash.Query.filter(tier == :gold and score >= ^min_i64)
+          |> Ash.Query.data_layer_query()
+
+        assert {:ok, gold_recs, %{narrowing_strategy: :secondary_index, candidate_count: 2}} =
+                 Xitdb.Ash.Query.execute_with_stats(db, min_bound_dl, Org)
+
+        assert Enum.map(gold_recs, & &1.id) |> Enum.sort() == [2, 3]
 
         # Selecting ALL attributes exercises to_mask == [] branch with no %Ash.NotLoaded{}
         all_attrs = Org |> Ash.Resource.Info.attributes() |> Enum.map(& &1.name)
@@ -2391,6 +2405,13 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                  Org
                  |> Ash.Query.select([:id])
                  |> Ash.Query.filter(id == ^o1_id and members_count >= 1)
+                 |> Ash.read!()
+
+        # Restricted select([:id]) with calculation depending on relationship forces expand_hydration_deps (kills L1098)
+        assert [%{id: 101}] =
+                 Member
+                 |> Ash.Query.select([:id])
+                 |> Ash.Query.filter(id == 101 and tier_score >= 60)
                  |> Ash.read!()
       end
     end

@@ -551,6 +551,15 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       {:ok, created_nil} = Mutator.upsert(Item, cs_nil_lbl, [:label], nil)
       assert created_nil.id != nil_labeled.id
 
+      # Guard rejections on Mutator.upsert (kills L155)
+      assert_raise FunctionClauseError, fn ->
+        apply(Mutator, :upsert, ["not_a_module", cs_code, [:code], nil])
+      end
+
+      assert_raise FunctionClauseError, fn ->
+        apply(Mutator, :upsert, [Item, cs_code, :not_a_list, nil])
+      end
+
       # 4. Sequences.plan_pk high-water mark boundary: current_val == prev returns no sequence ops (kills L4447 > to >=)
       cursor_root =
         case HardeningStore.current_db() do

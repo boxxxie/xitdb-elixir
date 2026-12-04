@@ -1064,6 +1064,44 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         assert skipped.id == orig_id
         assert skipped.label == "Replaced All"
         assert Ash.Resource.get_metadata(skipped, :upsert_skipped) == true
+
+        # 7. Empty upsert_fields: [] preserves existing fields AND skips update_default (`touch_tag` stays nil, kills L2945)
+        b_empty =
+          Ash.create!(
+            Badge,
+            %{code: "EMPTY-01", label: "OrigEmpty", note: "orig-note", locked: false},
+            action: :create,
+            domain: Domain
+          )
+
+        assert b_empty.touch_tag == nil
+
+        b_after =
+          Ash.create!(
+            Badge,
+            %{code: "EMPTY-01", label: "NewIgnored", note: "new-ignored"},
+            action: :upsert_nil,
+            upsert_fields: [],
+            domain: Domain
+          )
+
+        assert b_after.id == b_empty.id
+        assert b_after.label == "OrigEmpty"
+        assert b_after.note == "orig-note"
+        assert b_after.touch_tag == nil
+
+        # 8. Upsert with upsert_identity: nil falls back to explicit keys [:code] (kills L2405)
+        cs_nil_id =
+          Ash.Changeset.for_create(Badge, :upsert_list, %{
+            code: "EMPTY-01",
+            label: "UpdatedViaKeys"
+          })
+
+        assert {:ok, b_via_keys} = Xitdb.Ash.Mutator.upsert(Badge, cs_nil_id, [:code], nil)
+
+        assert b_via_keys.id == b_empty.id
+        assert b_via_keys.label == "UpdatedViaKeys"
+        assert b_via_keys.touch_tag == "touched"
       end
 
       test "isolates :context and :attribute multitenancy and partial where: identities across create and upsert" do
@@ -3242,6 +3280,89 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                  {"pre-1", "batch-body-2", "t2"},
                  {"pre-2", "distinct-body", "t3"}
                ]
+
+        # 7. Mixed nil/explicit tenant bulk_create upsert falls back only on nil-tenant changesets (kills L2220)
+        cs_nil_ten =
+          Ash.Changeset.for_create(ContextTenantDoc, :upsert_by_slug, %{
+            slug: "mix-fb",
+            body: "fb-v1",
+            tag: "mix"
+          })
+
+        cs_exp_ten =
+          ContextTenantDoc
+          |> Ash.Changeset.for_create(:upsert_by_slug, %{
+            slug: "mix-exp",
+            body: "exp-v1",
+            tag: "mix"
+          })
+          |> Ash.Changeset.set_tenant("t_upsert_exp")
+
+        assert {:ok, [m_fb, m_exp]} =
+                 Xitdb.Ash.Mutator.bulk_create(ContextTenantDoc, [cs_nil_ten, cs_exp_ten],
+                   tenant: "t_upsert_fb",
+                   upsert?: true,
+                   upsert_keys: [:slug],
+                   upsert_identity: :unique_slug,
+                   return_records?: true
+                 )
+
+        assert m_fb.body == "fb-v1"
+        assert m_exp.body == "exp-v1"
+
+        assert Enum.map(
+                 Ash.read!(ContextTenantDoc, domain: Domain, tenant: "t_upsert_fb"),
+                 &Ash.CiString.value(&1.slug)
+               ) == ["mix-fb"]
+
+        assert Enum.map(
+                 Ash.read!(ContextTenantDoc, domain: Domain, tenant: "t_upsert_exp"),
+                 &Ash.CiString.value(&1.slug)
+               ) == ["mix-exp"]
+
+        # 8. Bulk upsert when first changeset fails upsert_condition (:skipped) still applies second changeset cleanly (kills L2246)
+        b_lock =
+          Ash.create!(
+            Badge,
+            %{code: "BULK-LOCK", label: "Locked", locked: true},
+            action: :create,
+            domain: Domain
+          )
+
+        b_open =
+          Ash.create!(
+            Badge,
+            %{code: "BULK-OPEN", label: "OpenOld", locked: false},
+            action: :create,
+            domain: Domain
+          )
+
+        cs_skip =
+          Ash.Changeset.for_create(Badge, :upsert_if_unlocked, %{
+            code: "BULK-LOCK",
+            label: "ShouldSkip"
+          })
+
+        cs_apply =
+          Ash.Changeset.for_create(Badge, :upsert_if_unlocked, %{
+            code: "BULK-OPEN",
+            label: "OpenNew"
+          })
+
+        assert {:ok, [res_apply]} =
+                 Xitdb.Ash.Mutator.bulk_create(Badge, [cs_skip, cs_apply],
+                   upsert?: true,
+                   upsert_keys: [:code],
+                   upsert_identity: :unique_code,
+                   upsert_condition:
+                     Ash.Resource.Info.action(Badge, :upsert_if_unlocked).upsert_condition,
+                   return_skipped_upsert?: true,
+                   return_records?: true
+                 )
+
+        assert res_apply.id == b_open.id
+        assert res_apply.label == "OpenNew"
+        assert Ash.get!(Badge, b_lock.id, domain: Domain).label == "Locked"
       end
 
       test "bulk_create upsert on nested_in :many hydrates existing record and cleans up stale secondary index (kills L1262)" do

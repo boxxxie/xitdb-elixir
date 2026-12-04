@@ -573,13 +573,11 @@ defmodule Xitdb.Ash.SearchTest do
   end
 
   describe "index_records!/4" do
-    alias Xitdb.Ash.SearchTest.{
-      SearchRebuildAttrTenant,
-      SearchRebuildDomain,
-      SearchRebuildOrg,
-      SearchRebuildProfile,
-      SearchRebuildStore
-    }
+    alias Xitdb.Ash.SearchTest.SearchRebuildAttrTenant
+    alias Xitdb.Ash.SearchTest.SearchRebuildDomain
+    alias Xitdb.Ash.SearchTest.SearchRebuildOrg
+    alias Xitdb.Ash.SearchTest.SearchRebuildProfile
+    alias Xitdb.Ash.SearchTest.SearchRebuildStore
 
     setup do
       {:ok, pid} =

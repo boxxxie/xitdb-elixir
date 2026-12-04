@@ -3,7 +3,11 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     use ExUnit.Case, async: true
 
     alias Spark.Error.DslError
-    alias Xitdb.Ash.{Index, Info, NestedIn, Reference, SearchField}
+    alias Xitdb.Ash.Index
+    alias Xitdb.Ash.Info
+    alias Xitdb.Ash.NestedIn
+    alias Xitdb.Ash.Reference
+    alias Xitdb.Ash.SearchField
 
     defmodule StoreA do
     end

@@ -17,7 +17,8 @@ end
 defmodule Xitdb.Features.TransactionsAndTimeTravelSpec do
   use Xitdb.FeatureCase, async: true
 
-  alias Xitdb.Features.TransactionsAndTimeTravelSpec.{CustomPayload, UnencodedPayload}
+  alias Xitdb.Features.TransactionsAndTimeTravelSpec.CustomPayload
+  alias Xitdb.Features.TransactionsAndTimeTravelSpec.UnencodedPayload
 
   scenario "client mutates nested structures using put_in/3, update_in/3, and pop_in/2 inside Xitdb.transact/2" do
     @given memory_database()

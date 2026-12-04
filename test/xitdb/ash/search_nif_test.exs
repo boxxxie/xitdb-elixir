@@ -5,7 +5,10 @@ defmodule Xitdb.Ash.SearchNifTest do
   alias Xitdb.Ash.Search
   alias Xitdb.Ash.Search.Storage
   alias Xitdb.Ash.TestSandbox
-  alias Xitdb.TestSupport.{AppStore, MdmDomain, MdmStore, Organization}
+  alias Xitdb.TestSupport.AppStore
+  alias Xitdb.TestSupport.MdmDomain
+  alias Xitdb.TestSupport.MdmStore
+  alias Xitdb.TestSupport.Organization
 
   defmodule IntDoc do
     use Ash.Resource,
