@@ -15,15 +15,15 @@
     - [x] Run `mix precommit`.
 
 ## Phase 2: Authoritative Bulk Prefetching & Telemetry Hardening in `Xitdb.Ash.Mutator`
-- [ ] Task: Make `prefetch_bulk_lookups` authoritative for bulk create/upsert batches
-    - [ ] Audit all consumers of prefetched maps (`verify_bulk_pk_unused`, `resolve_bulk_existing`, `lookup_prefetched`) in `lib/xitdb/ash/mutator.ex`.
-    - [ ] Guarantee every required PK, parent-slot, and identity key in the batch is populated in the prefetch result, and remove silent per-row `Indexer.fetch_cursor/4` fallback paths inside bulk loops.
-    - [ ] Add unit/integration tests covering empty collections, existing PKs, nested parent slots, and identity collisions in bulk batches.
-- [ ] Task: Add telemetry measurement assertions for `Xitdb.Ash.Mutator`
-    - [ ] Write ExUnit tests asserting `record_count` and non-negative `duration` telemetry measurements across `create`, `bulk_create`, `update_query`, and `destroy_query`.
-- [ ] Task: Verify Phase 2 with `mix muex` on `ash/mutator.ex` and `mix precommit`
-    - [ ] Run `mix muex --files "lib/xitdb/ash/mutator.ex" --mirror native` and confirm `>= 75%` score.
-    - [ ] Run `mix precommit`.
+- [x] Task: Make `prefetch_bulk_lookups` authoritative for bulk create/upsert batches
+    - [x] Audit all consumers of prefetched maps (`verify_bulk_pk_unused`, `resolve_bulk_existing`, `lookup_prefetched`) in `lib/xitdb/ash/mutator.ex`.
+    - [x] Guarantee every required PK, parent-slot, and identity key in the batch is populated in the prefetch result, and remove silent per-row `Indexer.fetch_cursor/4` fallback paths inside bulk loops.
+    - [x] Add unit/integration tests covering empty collections, existing PKs, nested parent slots, and identity collisions in bulk batches.
+- [x] Task: Add telemetry measurement assertions for `Xitdb.Ash.Mutator`
+    - [x] Write ExUnit tests asserting `record_count` and non-negative `duration` telemetry measurements across `create`, `bulk_create`, `update_query`, and `destroy_query`.
+- [x] Task: Verify Phase 2 with `mix muex` on `ash/mutator.ex` and `mix precommit`
+    - [x] Run `mix muex --files "lib/xitdb/ash/mutator.ex" --mirror native` and confirm `>= 75%` score.
+    - [x] Run `mix precommit`.
 
 ## Phase 3: Pure `Xitdb.Ash.Query.Planner` Extraction & Stats Contract Tests
 - [ ] Task: Extract `Xitdb.Ash.Query.Planner` (`lib/xitdb/ash/query/planner.ex`)

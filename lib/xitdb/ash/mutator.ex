@@ -424,10 +424,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           seq_state: seq_state,
           seen_pks: MapSet.new(),
           col_exists: prefetch.col_exists,
-          col_cursors: prefetch.col_cursors,
           prefetched_col_entries: prefetch.prefetched_col_entries,
           prefetched_parent_locs: prefetch.prefetched_parent_locs,
-          parent_col_cache: prefetch.parent_col_cache,
           prefetched_parents: prefetch.prefetched_parents,
           prefetched_identities: prefetch.prefetched_identities,
           verified_parents: MapSet.new(),
@@ -465,7 +463,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                  pk_val = Map.get(record_with_pk, pk_name),
                  {:ok, doc_id, next_seen_pks, st_after_pk} <-
                    verify_bulk_pk_unused(
-                     cursor_root,
                      resource,
                      nested_spec,
                      scoped_col,
@@ -481,7 +478,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                  :ok <- verify_create_filter(record, resource, cs),
                  {existing_cur, existing_record, old_parent_doc_id, st_after_existing} <-
                    resolve_bulk_existing(
-                     cursor_root,
                      resource,
                      read_plan,
                      nested_spec,
@@ -496,7 +492,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                    ),
                  {:ok, st_after_id} <-
                    accumulate_bulk_identities(
-                     cursor_root,
                      resource,
                      identities,
                      existing_record,
@@ -614,12 +609,12 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           Enum.reduce(unique_cols, {%{}, %{}, %{}}, fn scoped_col, {ex_acc, cur_acc, pre_acc} ->
             col_cur = cursor_root[scoped_col]
             exists? = match?(%Xitdb.Cursor{}, col_cur)
-            next_pre = if exists?, do: pre_acc, else: Map.put(pre_acc, scoped_col, :empty)
+            init_bucket = if exists?, do: {MapSet.new(), %{}}, else: :empty
 
             {
               Map.put(ex_acc, scoped_col, exists?),
               Map.put(cur_acc, scoped_col, col_cur),
-              next_pre
+              Map.put(pre_acc, scoped_col, init_bucket)
             }
           end)
         else
@@ -639,12 +634,12 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                   end
 
                 exists? = slot_cur != nil
-                next_loc = if exists?, do: loc_m, else: Map.put(loc_m, scoped_col, :empty)
+                init_loc = if exists?, do: {MapSet.new(), %{}}, else: :empty
 
                 {
                   Map.put(ex_m, {:parent_slot, scoped_col}, exists?),
                   Map.put(idx_m, {scoped_col, parent_slot}, slot_cur),
-                  next_loc
+                  Map.put(loc_m, scoped_col, init_loc)
                 }
               end)
 
@@ -657,14 +652,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
               Enum.reduce(unique_parent_cols, {%{}, %{}}, fn parent_col, {cur_m, pre_m} ->
                 pcol_cur = cursor_root[parent_col]
 
-                next_pre =
-                  if match?(%Xitdb.Cursor{}, pcol_cur) do
-                    pre_m
-                  else
-                    Map.put(pre_m, parent_col, :empty)
-                  end
+                init_parent =
+                  if match?(%Xitdb.Cursor{}, pcol_cur), do: {MapSet.new(), %{}}, else: :empty
 
-                {Map.put(cur_m, parent_col, pcol_cur), next_pre}
+                {Map.put(cur_m, parent_col, pcol_cur), Map.put(pre_m, parent_col, init_parent)}
               end)
 
             {ex_acc, idx_acc, loc_acc, pcur_acc, ppre_acc}
@@ -693,8 +684,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                 _ -> nil
               end
 
-            next_pre = if slot_cur != nil, do: pre_m, else: Map.put(pre_m, key, :empty)
-            {Map.put(idx_m, key, slot_cur), next_pre}
+            init_id = if slot_cur != nil, do: {MapSet.new(), %{}}, else: :empty
+            {Map.put(idx_m, key, slot_cur), Map.put(pre_m, key, init_id)}
           end)
         end
 
@@ -709,10 +700,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       if not (any_col_exists? or any_parent_exists? or any_id_exists?) do
         %{
           col_exists: col_exists,
-          col_cursors: col_cursors,
           prefetched_col_entries: prefetched_col_entries,
           prefetched_parent_locs: prefetched_parent_locs,
-          parent_col_cache: parent_col_cache,
           prefetched_parents: prefetched_parents,
           idx_slots: idx_slots,
           prefetched_identities: prefetched_identities
@@ -737,7 +726,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         collected =
           Enum.reduce(items, pre_acc, fn {cs, _idx, scoped_col, after_atomics}, acc ->
             tenant = cs.tenant
-            allow_existing? = allow_existing_cursor?(cs)
 
             record =
               if attr_tenant? and tenant != nil and is_nil(Map.get(after_atomics, tenant_attr)) do
@@ -767,7 +755,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                 if pk_val != nil do
                   case nested_spec do
                     nil ->
-                      if Map.get(col_exists, scoped_col, false) do
+                      if Map.fetch!(col_exists, scoped_col) do
                         doc_id = Codec.encode_pk_doc_id(pk_attr, pk_val)
                         Map.update!(acc, :col_keys, &put_bucket_key(&1, scoped_col, doc_id))
                       else
@@ -775,7 +763,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                       end
 
                     %{cardinality: :many} ->
-                      if Map.get(col_exists, {:parent_slot, scoped_col}, false) do
+                      if Map.fetch!(col_exists, {:parent_slot, scoped_col}) do
                         pk_hex =
                           pk_attr
                           |> Codec.encode_scalar_key(pk_val)
@@ -788,20 +776,16 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                             &put_bucket_key(&1, scoped_col, pk_hex)
                           )
 
-                        if allow_existing? do
-                          parent_col =
-                            Indexer.resolve_parent_collection(nested_spec, tenant, resource)
+                        parent_col =
+                          Indexer.resolve_parent_collection(nested_spec, tenant, resource)
 
-                          if match?(%Xitdb.Cursor{}, Map.get(parent_col_cache, parent_col)) do
-                            %{
-                              acc_loc
-                              | nested_existing_refs: [
-                                  {scoped_col, pk_hex, parent_col} | acc_loc.nested_existing_refs
-                                ]
-                            }
-                          else
+                        if match?(%Xitdb.Cursor{}, Map.get(parent_col_cache, parent_col)) do
+                          %{
                             acc_loc
-                          end
+                            | nested_existing_refs: [
+                                {scoped_col, pk_hex, parent_col} | acc_loc.nested_existing_refs
+                              ]
+                          }
                         else
                           acc_loc
                         end
@@ -917,10 +901,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
         %{
           col_exists: col_exists,
-          col_cursors: col_cursors,
           prefetched_col_entries: prefetched_col_entries,
           prefetched_parent_locs: prefetched_parent_locs,
-          parent_col_cache: parent_col_cache,
           prefetched_parents: prefetched_parents,
           idx_slots: idx_slots,
           prefetched_identities: prefetched_identities
@@ -946,13 +928,9 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       |> Enum.reduce(%{}, fn chunk, acc ->
         case Xitdb.NIF.nif_slot_get_keys(db_ref, tag_id, value, chunk) do
           {:ok, map} when is_map(map) ->
-            if map_size(map) == 0 do
-              acc
-            else
-              Enum.reduce(map, acc, fn {k, v}, m ->
-                Map.put(m, k, Xitdb.Cursor.unwrap_nif_value(db_ref, v, moment))
-              end)
-            end
+            Enum.reduce(map, acc, fn {k, v}, m ->
+              Map.put(m, k, Xitdb.Cursor.unwrap_nif_value(db_ref, v, moment))
+            end)
 
           {:error, reason} ->
             raise Xitdb.Error, reason: reason
@@ -960,20 +938,21 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end)
     end
 
-    defp lookup_prefetched(cache, bucket_key, entry_key, fallback_fun) do
-      case Map.fetch(cache, bucket_key) do
-        {:ok, :empty} ->
+    defp fetch_prefetched!(cache, bucket_key, entry_key) do
+      case Map.fetch!(cache, bucket_key) do
+        :empty ->
           nil
 
-        {:ok, {queried_set, result_map}} ->
+        {queried_set, result_map} ->
           if MapSet.member?(queried_set, entry_key) do
             Map.get(result_map, entry_key)
           else
-            fallback_fun.()
+            raise KeyError,
+              key: {bucket_key, entry_key},
+              term: cache,
+              message:
+                "authoritative bulk prefetch missing key #{inspect(entry_key)} in #{inspect(bucket_key)}"
           end
-
-        :error ->
-          fallback_fun.()
       end
     end
 
@@ -1001,7 +980,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     end
 
     defp verify_bulk_pk_unused(
-           _cursor_root,
            _resource,
            _nested_spec,
            _scoped_col,
@@ -1016,7 +994,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     end
 
     defp verify_bulk_pk_unused(
-           cursor_root,
            resource,
            nested_spec,
            scoped_col,
@@ -1037,22 +1014,19 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         if allow_existing? do
           {:ok, doc_id, next_seen_pks, st}
         else
-          {col_exists?, st1} = check_bulk_col_exists(cursor_root, nested_spec, scoped_col, st)
+          col_exists? =
+            case nested_spec do
+              nil -> Map.fetch!(st.col_exists, scoped_col)
+              %{cardinality: :many} -> Map.fetch!(st.col_exists, {:parent_slot, scoped_col})
+            end
 
           if not col_exists? do
-            {:ok, doc_id, next_seen_pks, st1}
+            {:ok, doc_id, next_seen_pks, st}
           else
             existing? =
               case nested_spec do
                 nil ->
-                  col_cur = Map.fetch!(st1.col_cursors, scoped_col)
-
-                  lookup_prefetched(
-                    st1.prefetched_col_entries,
-                    scoped_col,
-                    doc_id,
-                    fn -> col_cur[doc_id] end
-                  ) != nil
+                  fetch_prefetched!(st.prefetched_col_entries, scoped_col, doc_id) != nil
 
                 %{cardinality: :many} ->
                   pk_hex =
@@ -1060,22 +1034,26 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                     |> Codec.encode_scalar_key(pk_val)
                     |> IndexStorage.encode_btree_key()
 
-                  prefetched_nil? =
-                    case Map.fetch(st1.prefetched_parent_locs, scoped_col) do
-                      {:ok, :empty} ->
+                  case fetch_prefetched!(st.prefetched_parent_locs, scoped_col, pk_hex) do
+                    old_parent_doc_id when is_binary(old_parent_doc_id) ->
+                      parent_col =
+                        Indexer.resolve_parent_collection(nested_spec, tenant, resource)
+
+                      with %Xitdb.Cursor{} = pcur <-
+                             fetch_prefetched!(
+                               st.prefetched_parents,
+                               parent_col,
+                               old_parent_doc_id
+                             ),
+                           %Xitdb.Cursor{} = sub <- pcur[nested_spec.path],
+                           %Xitdb.Cursor{} <- sub[doc_id] do
                         true
+                      else
+                        _ -> false
+                      end
 
-                      {:ok, {qset, pmap}} ->
-                        MapSet.member?(qset, pk_hex) and Map.get(pmap, pk_hex) == nil
-
-                      :error ->
-                        false
-                    end
-
-                  if prefetched_nil? do
-                    false
-                  else
-                    Indexer.fetch_cursor(cursor_root, resource, pk_val, tenant) != :none
+                    _ ->
+                      false
                   end
               end
 
@@ -1083,48 +1061,14 @@ if Code.ensure_loaded?(Ash.DataLayer) do
               {:error,
                InvalidChanges.exception(fields: [pk_name], message: "has already been taken")}
             else
-              {:ok, doc_id, next_seen_pks, st1}
+              {:ok, doc_id, next_seen_pks, st}
             end
           end
         end
       end
     end
 
-    defp check_bulk_col_exists(cursor_root, nil, scoped_col, st) do
-      case Map.fetch(st.col_exists, scoped_col) do
-        {:ok, exists?} ->
-          {exists?, st}
-
-        :error ->
-          col_cur = cursor_root[scoped_col]
-          exists? = match?(%Xitdb.Cursor{}, col_cur)
-
-          {exists?,
-           %{
-             st
-             | col_exists: Map.put(st.col_exists, scoped_col, exists?),
-               col_cursors: Map.put(st.col_cursors, scoped_col, col_cur)
-           }}
-      end
-    end
-
-    defp check_bulk_col_exists(cursor_root, %{cardinality: :many}, scoped_col, st) do
-      slot_key = {:parent_slot, scoped_col}
-
-      case Map.fetch(st.col_exists, slot_key) do
-        {:ok, exists?} ->
-          {exists?, st}
-
-        :error ->
-          exists? =
-            IndexStorage.get_index_slot(cursor_root, scoped_col, Indexer.parent_slot()) != nil
-
-          {exists?, %{st | col_exists: Map.put(st.col_exists, slot_key, exists?)}}
-      end
-    end
-
     defp resolve_bulk_existing(
-           _cursor_root,
            _resource,
            _read_plan,
            _nested_spec,
@@ -1141,7 +1085,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     end
 
     defp resolve_bulk_existing(
-           cursor_root,
            _resource,
            read_plan,
            nil,
@@ -1154,18 +1097,9 @@ if Code.ensure_loaded?(Ash.DataLayer) do
            need_existing_record?,
            st
          ) do
-      {col_exists?, st1} = check_bulk_col_exists(cursor_root, nil, scoped_col, st)
-
       existing_cur =
-        if col_exists? do
-          col_cur = Map.fetch!(st1.col_cursors, scoped_col)
-
-          case lookup_prefetched(
-                 st1.prefetched_col_entries,
-                 scoped_col,
-                 doc_id,
-                 fn -> col_cur[doc_id] end
-               ) do
+        if Map.fetch!(st.col_exists, scoped_col) do
+          case fetch_prefetched!(st.prefetched_col_entries, scoped_col, doc_id) do
             %Xitdb.Cursor{} = c -> c
             _ -> nil
           end
@@ -1180,11 +1114,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           nil
         end
 
-      {existing_cur, existing_record, nil, st1}
+      {existing_cur, existing_record, nil, st}
     end
 
     defp resolve_bulk_existing(
-           cursor_root,
            resource,
            read_plan,
            %{cardinality: :many} = nested,
@@ -1198,56 +1131,11 @@ if Code.ensure_loaded?(Ash.DataLayer) do
            st
          ) do
       pk_hex = pk_attr |> Codec.encode_scalar_key(pk_val) |> IndexStorage.encode_btree_key()
-
-      {parent_slot_cur, st1} =
-        fetch_cached_idx_slot(cursor_root, scoped_col, Indexer.parent_slot(), st)
-
-      old_parent_doc_id =
-        case parent_slot_cur do
-          %Xitdb.Cursor{} ->
-            lookup_prefetched(
-              st1.prefetched_parent_locs,
-              scoped_col,
-              pk_hex,
-              fn -> parent_slot_cur[pk_hex] end
-            )
-
-          _ ->
-            nil
-        end
+      old_parent_doc_id = fetch_prefetched!(st.prefetched_parent_locs, scoped_col, pk_hex)
 
       if is_binary(old_parent_doc_id) do
         parent_col = Indexer.resolve_parent_collection(nested, tenant, resource)
-
-        {pcur, st2} =
-          case Map.fetch(st1.prefetched_parents, parent_col) do
-            {:ok, :empty} ->
-              {nil, st1}
-
-            {:ok, {qset, pmap}} ->
-              if MapSet.member?(qset, old_parent_doc_id) do
-                {Map.get(pmap, old_parent_doc_id), st1}
-              else
-                {parent_col_cur, next_st} = fetch_cached_parent_col(cursor_root, parent_col, st1)
-
-                cur =
-                  if match?(%Xitdb.Cursor{}, parent_col_cur),
-                    do: parent_col_cur[old_parent_doc_id],
-                    else: nil
-
-                {cur, next_st}
-              end
-
-            :error ->
-              {parent_col_cur, next_st} = fetch_cached_parent_col(cursor_root, parent_col, st1)
-
-              cur =
-                if match?(%Xitdb.Cursor{}, parent_col_cur),
-                  do: parent_col_cur[old_parent_doc_id],
-                  else: nil
-
-              {cur, next_st}
-          end
+        pcur = fetch_prefetched!(st.prefetched_parents, parent_col, old_parent_doc_id)
 
         existing_cur =
           with %Xitdb.Cursor{} <- pcur,
@@ -1265,9 +1153,9 @@ if Code.ensure_loaded?(Ash.DataLayer) do
             nil
           end
 
-        {existing_cur, existing_record, old_parent_doc_id, st2}
+        {existing_cur, existing_record, old_parent_doc_id, st}
       else
-        {nil, nil, nil, st1}
+        {nil, nil, nil, st}
       end
     end
 
@@ -1279,7 +1167,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     end
 
     defp accumulate_bulk_identities(
-           _cursor_root,
            _resource,
            [],
            _existing_record,
@@ -1292,7 +1179,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
          do: {:ok, st}
 
     defp accumulate_bulk_identities(
-           cursor_root,
            resource,
            identities,
            existing_record,
@@ -1312,7 +1198,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           id_col = Indexer.identity_collection(resource, identity, tenant)
           slot = Indexer.identity_slot_name(identity.name)
           owner_id = Indexer.encode_identity_owner(resource, identity, scoped_col, doc_id)
-          {slot_cur, acc_st1} = fetch_cached_idx_slot(cursor_root, id_col, slot, acc_st)
+          slot_cur = Map.fetch!(acc_st.idx_slots, {id_col, slot})
 
           acc_st2 =
             if old_key != nil and old_key != new_key do
@@ -1320,12 +1206,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
               old_owner =
                 if match?(%Xitdb.Cursor{}, slot_cur) do
-                  lookup_prefetched(
-                    acc_st1.prefetched_identities,
-                    {id_col, slot},
-                    old_hex,
-                    fn -> slot_cur[old_hex] end
-                  )
+                  slot_cur[old_hex]
                 else
                   nil
                 end
@@ -1336,22 +1217,22 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
                 next_removals =
                   Map.update(
-                    acc_st1.unique_removals,
+                    acc_st.unique_removals,
                     bucket_key,
                     MapSet.new([old_hex]),
                     &MapSet.put(&1, old_hex)
                   )
 
                 %{
-                  acc_st1
-                  | unique_released: MapSet.put(acc_st1.unique_released, old_seen_key),
+                  acc_st
+                  | unique_released: MapSet.put(acc_st.unique_released, old_seen_key),
                     unique_removals: next_removals
                 }
               else
-                acc_st1
+                acc_st
               end
             else
-              acc_st1
+              acc_st
             end
 
           if is_nil(new_key) do
@@ -1372,11 +1253,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                   case slot_cur do
                     %Xitdb.Cursor{} ->
                       stored_owner =
-                        lookup_prefetched(
+                        fetch_prefetched!(
                           acc_st2.prefetched_identities,
                           {id_col, slot},
-                          hex_key,
-                          fn -> slot_cur[hex_key] end
+                          hex_key
                         )
 
                       case stored_owner do
@@ -1627,65 +1507,17 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
-    defp fetch_cached_parent_col(cursor_root, parent_col, st) do
-      case Map.fetch(st.parent_col_cache, parent_col) do
-        {:ok, cur} ->
-          {cur, st}
-
-        :error ->
-          cur = cursor_root[parent_col]
-          {cur, %{st | parent_col_cache: Map.put(st.parent_col_cache, parent_col, cur)}}
-      end
-    end
-
-    defp verify_bulk_parent_exists(cursor_root, parent_col, parent_doc_id, fk_attr, st) do
+    defp verify_bulk_parent_exists(_cursor_root, parent_col, parent_doc_id, fk_attr, st) do
       key = {parent_col, parent_doc_id}
 
       if MapSet.member?(st.verified_parents, key) do
         {:ok, st}
       else
-        case Map.fetch(st.prefetched_parents, parent_col) do
-          {:ok, :empty} ->
-            {:error, InvalidChanges.exception(fields: [fk_attr], message: "does not exist")}
-
-          {:ok, {qset, pmap}} ->
-            if MapSet.member?(qset, parent_doc_id) do
-              if Map.get(pmap, parent_doc_id) != nil do
-                {:ok, %{st | verified_parents: MapSet.put(st.verified_parents, key)}}
-              else
-                {:error, InvalidChanges.exception(fields: [fk_attr], message: "does not exist")}
-              end
-            else
-              verify_bulk_parent_exists_uncached(
-                cursor_root,
-                parent_col,
-                parent_doc_id,
-                fk_attr,
-                st
-              )
-            end
-
-          :error ->
-            verify_bulk_parent_exists_uncached(
-              cursor_root,
-              parent_col,
-              parent_doc_id,
-              fk_attr,
-              st
-            )
+        if fetch_prefetched!(st.prefetched_parents, parent_col, parent_doc_id) != nil do
+          {:ok, %{st | verified_parents: MapSet.put(st.verified_parents, key)}}
+        else
+          {:error, InvalidChanges.exception(fields: [fk_attr], message: "does not exist")}
         end
-      end
-    end
-
-    defp verify_bulk_parent_exists_uncached(cursor_root, parent_col, parent_doc_id, fk_attr, st) do
-      key = {parent_col, parent_doc_id}
-      {parent_col_cur, st1} = fetch_cached_parent_col(cursor_root, parent_col, st)
-      exists? = match?(%Xitdb.Cursor{}, parent_col_cur) and parent_col_cur[parent_doc_id] != nil
-
-      if exists? do
-        {:ok, %{st1 | verified_parents: MapSet.put(st1.verified_parents, key)}}
-      else
-        {:error, InvalidChanges.exception(fields: [fk_attr], message: "does not exist")}
       end
     end
 
