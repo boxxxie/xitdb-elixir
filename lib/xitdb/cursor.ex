@@ -2166,20 +2166,11 @@ defimpl Enumerable, for: Xitdb.Cursor do
   end
 
   def count(%Cursor{} = cursor) do
-    if cursor.tx_mode and
-         (map_size(cursor.staged_overrides) > 0 or MapSet.size(cursor.deleted_paths) > 0 or
-            map_size(cursor.staged_list_edits) > 0 or cursor.fork_aliases != []) do
+    if has_staged_tx_edits?(cursor) do
       {:error, __MODULE__}
     else
-      %Cursor{db_ref: db_ref, tag_id: tag_id, value: val, root: root, moment: moment} =
-        Cursor.ensure_resolved(cursor)
-
-      {nid, nval} =
-        cond do
-          root and tag_id != -1 and val == 0 -> {tag_id, 0}
-          root -> {-1, moment}
-          true -> {tag_id, val}
-        end
+      %Cursor{db_ref: db_ref} = resolved = Cursor.ensure_resolved(cursor)
+      {nid, nval} = nif_slot_coords(resolved)
 
       case NIF.nif_slot_count(db_ref, nid, nval) do
         {:ok, n} when is_integer(n) -> {:ok, n}
@@ -2216,14 +2207,10 @@ defimpl Enumerable, for: Xitdb.Cursor do
   end
 
   def member?(%Cursor{} = raw_cursor, candidate) do
-    if raw_cursor.tx_mode and
-         (map_size(raw_cursor.staged_overrides) > 0 or
-            MapSet.size(raw_cursor.deleted_paths) > 0 or
-            map_size(raw_cursor.staged_list_edits) > 0 or
-            raw_cursor.fork_aliases != []) do
+    if has_staged_tx_edits?(raw_cursor) do
       {:error, __MODULE__}
     else
-      %Cursor{db_ref: db_ref, tag: tag, tag_id: tag_id, value: val, root: root, moment: moment} =
+      %Cursor{db_ref: db_ref, tag: tag, root: root} =
         cursor = Cursor.ensure_resolved(raw_cursor)
 
       cond do
@@ -2235,12 +2222,7 @@ defimpl Enumerable, for: Xitdb.Cursor do
 
         tag in [:hash_set, :counted_hash_set, :sorted_set] ->
           if is_binary(candidate) do
-            {nid, nval} =
-              cond do
-                root and tag_id != -1 and val == 0 -> {tag_id, 0}
-                root -> {-1, moment}
-                true -> {tag_id, val}
-              end
+            {nid, nval} = nif_slot_coords(cursor)
 
             case NIF.nif_slot_contains(db_ref, nid, nval, candidate) do
               {:ok, bool} -> {:ok, bool}
@@ -2288,29 +2270,13 @@ defimpl Enumerable, for: Xitdb.Cursor do
     do: {:ok, 0, fn _start, _len, _step -> [] end}
 
   def slice(%Cursor{} = raw_cursor) do
-    if raw_cursor.tx_mode and
-         (map_size(raw_cursor.staged_overrides) > 0 or
-            MapSet.size(raw_cursor.deleted_paths) > 0 or
-            map_size(raw_cursor.staged_list_edits) > 0 or
-            raw_cursor.fork_aliases != []) do
+    if has_staged_tx_edits?(raw_cursor) do
       {:error, __MODULE__}
     else
       case Cursor.ensure_resolved(raw_cursor) do
-        %Cursor{
-          db_ref: db_ref,
-          tag: tag,
-          tag_id: tag_id,
-          value: val,
-          moment: moment,
-          root: root
-        } = cursor
+        %Cursor{db_ref: db_ref, tag: tag} = cursor
         when tag in [:array_list, :linked_array_list, :sorted_map, :sorted_set] ->
-          {nid, nval} =
-            cond do
-              root and tag_id != -1 and val == 0 -> {tag_id, 0}
-              root -> {-1, moment}
-              true -> {tag_id, val}
-            end
+          {nid, nval} = nif_slot_coords(cursor)
 
           case NIF.nif_slot_count(db_ref, nid, nval) do
             {:ok, size} ->
@@ -2519,6 +2485,19 @@ defimpl Enumerable, for: Xitdb.Cursor do
     unwrapped = Cursor.unwrap_nif_value(db_ref, raw_val, moment, child_steps)
     if tx_mode, do: Cursor.inherit_staged(unwrapped, parent), else: unwrapped
   end
+
+  defp has_staged_tx_edits?(%Cursor{tx_mode: true} = cursor) do
+    map_size(cursor.staged_overrides) > 0 or MapSet.size(cursor.deleted_paths) > 0 or
+      map_size(cursor.staged_list_edits) > 0 or cursor.fork_aliases != []
+  end
+
+  defp has_staged_tx_edits?(%Cursor{}), do: false
+
+  defp nif_slot_coords(%Cursor{root: true, tag_id: tag_id, value: 0}) when tag_id != -1,
+    do: {tag_id, 0}
+
+  defp nif_slot_coords(%Cursor{root: true, moment: moment}), do: {-1, moment}
+  defp nif_slot_coords(%Cursor{tag_id: tag_id, value: val}), do: {tag_id, val}
 end
 
 defimpl Inspect, for: Xitdb.Cursor do

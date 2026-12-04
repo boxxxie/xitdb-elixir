@@ -611,5 +611,144 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         assert stats_empty.result_count == 0
       end
     end
+
+    defmodule SelectOnlyCalc do
+      use Ash.Resource.Calculation
+
+      def select(_query, _opts, _context), do: [:notes]
+
+      @impl true
+      def expression(_opts, _context), do: %Ash.Query.Ref{relationship_path: [], attribute: :id}
+
+      @impl true
+      def calculate(records, _opts, _context), do: Enum.map(records, & &1.notes)
+    end
+
+    defmodule LoadOnlyCalc do
+      use Ash.Resource.Calculation
+
+      @impl true
+      def load(_query, _opts, _context), do: [:label]
+
+      @impl true
+      def expression(_opts, _context), do: %Ash.Query.Ref{relationship_path: [], attribute: :id}
+
+      @impl true
+      def calculate(records, _opts, _context), do: Enum.map(records, & &1.label)
+    end
+
+    describe "planner helper & hydration edge cases" do
+      test "extract_top_level_conjuncts handles nil and Ash.Filter structs" do
+        assert Planner.extract_top_level_conjuncts(nil) == []
+
+        q = Board |> Ash.Query.filter(status == :active and score > 5)
+        conjuncts = Planner.extract_top_level_conjuncts(q.filter)
+        assert length(conjuncts) == 2
+      end
+
+      test "collect_expr_ref_names handles nil, Ash.Filter, atom refs, relationship refs, and aggregates" do
+        base = MapSet.new([:id])
+        assert Planner.collect_expr_ref_names(base, nil) == base
+
+        q = Board |> Ash.Query.filter(status == :active)
+        from_filter = Planner.collect_expr_ref_names(base, q.filter)
+        assert MapSet.member?(from_filter, :status)
+
+        local_ref = %Ash.Query.Ref{relationship_path: [], attribute: :score}
+        rel_ref = %Ash.Query.Ref{relationship_path: [:cards], attribute: :title}
+
+        agg_ref = %Ash.Query.Ref{
+          relationship_path: [],
+          attribute: %Ash.Query.Aggregate{name: :card_count, load: :label}
+        }
+
+        assert MapSet.member?(Planner.collect_expr_ref_names(base, local_ref), :score)
+        refute MapSet.member?(Planner.collect_expr_ref_names(base, rel_ref), :title)
+
+        agg_names = Planner.collect_expr_ref_names(base, agg_ref)
+        assert MapSet.member?(agg_names, :card_count)
+        assert MapSet.member?(agg_names, :label)
+      end
+
+      test "collect_sort_or_distinct_names handles nil, Aggregate keys, and unknown keys" do
+        base = MapSet.new([:id])
+        assert Planner.collect_sort_or_distinct_names(base, nil) == base
+
+        agg = %Ash.Query.Aggregate{name: :card_count, load: :notes}
+        names = Planner.collect_sort_or_distinct_names(base, [{agg, :desc}, {123, :asc}])
+        assert MapSet.member?(names, :card_count)
+        assert MapSet.member?(names, :notes)
+        refute MapSet.member?(names, 123)
+      end
+
+      test "required_hydration_attrs returns :all when sort or calc expr references an Aggregate" do
+        agg = %Ash.Query.Aggregate{name: :card_count, load: :id}
+
+        sort_query = %Query{
+          resource: Board,
+          select: [:id],
+          sort: [{agg, :desc}]
+        }
+
+        assert Planner.plan(sort_query, Board).hydration_attrs == :all
+
+        calc_with_agg_expr = %Ash.Query.Calculation{
+          name: :agg_calc,
+          module: Ash.Resource.Calculation.Expression,
+          opts: [expr: %Ash.Query.Ref{relationship_path: [], attribute: agg}],
+          context: %{}
+        }
+
+        filter_agg_query = %Query{
+          resource: Board,
+          select: [:id],
+          filter: %Ash.Query.Ref{relationship_path: [], attribute: calc_with_agg_expr}
+        }
+
+        assert Planner.plan(filter_agg_query, Board).hydration_attrs == :all
+
+        calc_non_list_opts = %Ash.Query.Calculation{
+          name: :plain_calc,
+          module: SelectOnlyCalc,
+          opts: :not_a_list,
+          context: %{}
+        }
+
+        non_list_query = %Query{
+          resource: Board,
+          select: [:id],
+          filter: %Ash.Query.Ref{relationship_path: [], attribute: calc_non_list_opts}
+        }
+
+        assert %MapSet{} = attrs = Planner.plan(non_list_query, Board).hydration_attrs
+        assert MapSet.member?(attrs, :notes)
+      end
+
+      test "required_hydration_attrs includes calc module select/3 and load/3 dependencies" do
+        select_calc = %Ash.Query.Calculation{
+          name: :sel_c,
+          module: SelectOnlyCalc,
+          opts: [],
+          context: %{}
+        }
+
+        load_calc = %Ash.Query.Calculation{
+          name: :load_c,
+          module: LoadOnlyCalc,
+          opts: [],
+          context: %{}
+        }
+
+        q = %Query{
+          resource: Board,
+          select: [:id],
+          calculations: [{select_calc, nil}, {load_calc, nil}]
+        }
+
+        assert %MapSet{} = attrs = Planner.plan(q, Board).hydration_attrs
+        assert MapSet.member?(attrs, :notes)
+        assert MapSet.member?(attrs, :label)
+      end
+    end
   end
 end
