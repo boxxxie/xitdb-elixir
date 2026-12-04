@@ -1,0 +1,8 @@
+{
+  "track_id": "engine_mutation_architecture_20261204",
+  "type": "refactor",
+  "status": "new",
+  "created_at": "2026-12-04T05:54:00Z",
+  "updated_at": "2026-12-04T05:54:00Z",
+  "description": "Zero-Overhead Engine Architecture for Mutation Testability (Cursor, Ash.Query, Ash.Mutator -> >= 82% Overall / >= 75% per Engine File)"
+}
