@@ -1838,19 +1838,16 @@ defmodule Xitdb.Cursor do
 
   defp delete_overlay_steps(acc, _), do: acc
 
-  defp purge_prefix_from_map(map, _prefix) when map_size(map) == 0, do: map
   defp purge_prefix_from_map(_map, ""), do: %{}
 
   defp purge_prefix_from_map(map, prefix) do
     :maps.filter(fn k, _v -> not selector_prefix?(k, prefix) end, map)
   end
 
+  defp purge_prefix_from_set(_set, ""), do: MapSet.new()
+
   defp purge_prefix_from_set(set, prefix) do
-    cond do
-      MapSet.size(set) == 0 -> set
-      prefix == "" -> MapSet.new()
-      true -> set |> Enum.reject(&selector_prefix?(&1, prefix)) |> MapSet.new()
-    end
+    set |> Enum.reject(&selector_prefix?(&1, prefix)) |> MapSet.new()
   end
 
   defp selector_prefix?(sel, ""), do: is_binary(sel)

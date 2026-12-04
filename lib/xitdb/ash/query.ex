@@ -2399,11 +2399,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         end
 
       clean_source_ctx =
-        if is_map(source_ctx) do
-          Map.drop(source_ctx, [:private, :accessing_from, :loading_relationships?])
-        else
-          %{}
-        end
+        Map.drop(source_ctx || %{}, [:private, :accessing_from, :loading_relationships?])
 
       query_with_ctx =
         base_query
@@ -2850,8 +2846,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     end
 
     defp apply_optional_sort(records, nil, _opts), do: records
-    defp apply_optional_sort(records, [], _opts), do: records
-    defp apply_optional_sort([], _sort, _opts), do: []
 
     defp apply_optional_sort(records, sort, opts) do
       Sort.runtime_sort(records, sort, Keyword.put_new(opts, :rekey?, false))

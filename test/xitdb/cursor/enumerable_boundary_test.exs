@@ -64,4 +64,31 @@ defmodule Xitdb.Cursor.EnumerableBoundaryTest do
     assert Enumerable.member?(snap["meta"], {"a", 2}) == {:ok, false}
     assert Enumerable.member?(snap["meta"], {:non_binary, 1}) == {:ok, false}
   end
+
+  test "pop_in on array_list handles single-element tail pop, out-of-bounds, and middle pop", %{
+    db: db
+  } do
+    {:ok, _} =
+      Xitdb.transact(db, fn root ->
+        put_in(root, ["single"], [99])
+      end)
+
+    {:ok, _} =
+      Xitdb.transact(db, fn root ->
+        {popped, root} = pop_in(root, ["single", 0])
+        assert popped == 99
+        assert Enum.to_list(root["single"]) == []
+
+        {oob_hi, root} = pop_in(root, ["items", 99])
+        assert oob_hi == nil
+
+        assert_raise ArgumentError, ~r/cannot pop middle index/, fn ->
+          pop_in(root, ["items", 1])
+        end
+
+        root
+      end)
+
+    assert Enum.to_list(Xitdb.db(db)["single"]) == []
+  end
 end
