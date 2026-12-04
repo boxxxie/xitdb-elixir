@@ -26,15 +26,15 @@
     - [x] Run `mix precommit`.
 
 ## Phase 3: Pure `Xitdb.Ash.Query.Planner` Extraction & Stats Contract Tests
-- [ ] Task: Extract `Xitdb.Ash.Query.Planner` (`lib/xitdb/ash/query/planner.ex`)
-    - [ ] Move Stage 1 narrowing strategy selection, top-level conjunct extraction, predicate collection, and Stage 2 hydration dependency expansion into `Xitdb.Ash.Query.Planner`.
-    - [ ] Return an explicit `%Xitdb.Ash.Query.Planner.Plan{}` struct consumed by `Xitdb.Ash.Query`.
-    - [ ] Write direct unit tests in `test/xitdb/ash/query/planner_test.exs` covering every narrowing strategy (`:pk`, `:identity`, `:nested_subtree`, `:secondary_index`, `:empty`, `:full_scan`) and hydration dependency expansion.
-- [ ] Task: Add `Query.execute_with_stats/3` strategy & prefilter assertions
-    - [ ] Add tests asserting `stats.strategy`, hydrated counts, and Stage 3 prefiltering behavior across indexed, nested, derived, and empty-filter queries.
-- [ ] Task: Verify Phase 3 with `mix muex` on `ash/query.ex` + `planner.ex` and `mix precommit`
-    - [ ] Run `mix muex --files "lib/xitdb/ash/query.ex,lib/xitdb/ash/query/planner.ex" --mirror native` and confirm `>= 75%` score.
-    - [ ] Run `mix precommit`.
+- [x] Task: Extract `Xitdb.Ash.Query.Planner` (`lib/xitdb/ash/query/planner.ex`)
+    - [x] Move Stage 1 narrowing strategy selection, top-level conjunct extraction, predicate collection, and Stage 2 hydration dependency expansion into `Xitdb.Ash.Query.Planner`.
+    - [x] Return an explicit `%Xitdb.Ash.Query.Planner.Plan{}` struct consumed by `Xitdb.Ash.Query`.
+    - [x] Write direct unit tests in `test/xitdb/ash/query/planner_test.exs` covering every narrowing strategy (`:pk`, `:identity`, `:nested_subtree`, `:secondary_index`, `:empty`, `:full_scan`) and hydration dependency expansion.
+- [x] Task: Add `Query.execute_with_stats/3` strategy & prefilter assertions
+    - [x] Add tests asserting `stats.strategy`, hydrated counts, and Stage 3 prefiltering behavior across indexed, nested, derived, and empty-filter queries.
+- [x] Task: Verify Phase 3 with `mix muex` on `ash/query.ex` + `planner.ex` and `mix precommit`
+    - [x] Run `mix muex --files "lib/xitdb/ash/query.ex,lib/xitdb/ash/query/planner.ex" --mirror native` and confirm `>= 75%` score.
+    - [x] Run `mix precommit`.
 
 ## Phase 4: Micro-Guard Cleanup, Full Muex Gate & 1v1 Benchmark Verification
 - [ ] Task: Prune redundant BEAM micro-guards and equivalent multi-clause duplicates

@@ -11,19 +11,19 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     """
 
     alias Ash.Actions.Sort
-    alias Ash.Query.{Aggregate, BooleanExpression, Calculation, Not, Parent, Ref}
-
-    alias Ash.Query.Operator.{
-      Eq,
-      GreaterThan,
-      GreaterThanOrEqual,
-      In,
-      LessThan,
-      LessThanOrEqual
-    }
-
+    alias Ash.Query.Aggregate
+    alias Ash.Query.BooleanExpression
+    alias Ash.Query.Calculation
+    alias Ash.Query.Not
+    alias Ash.Query.Parent
+    alias Ash.Query.Ref
     alias Ash.Resource.Attribute
-    alias Xitdb.Ash.{Codec, Indexer, Info, Store}
+    alias Xitdb.Ash.Codec
+    alias Xitdb.Ash.Indexer
+    alias Xitdb.Ash.Info
+    alias Xitdb.Ash.Query.Planner
+    alias Xitdb.Ash.Query.Planner.Plan
+    alias Xitdb.Ash.Store
 
     defstruct [
       :resource,
@@ -192,6 +192,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
              %{
                narrowing_strategy: atom(),
                candidate_count: non_neg_integer(),
+               hydrated_count: non_neg_integer(),
+               prefiltered_count: non_neg_integer(),
                result_count: non_neg_integer()
              }}
             | {:error, term()}
@@ -200,20 +202,30 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           %__MODULE__{context: %{__stub_empty__: true}},
           _resource
         ) do
-      {:ok, [], %{narrowing_strategy: :empty, candidate_count: 0, result_count: 0}}
+      {:ok, [],
+       %{
+         narrowing_strategy: :empty,
+         candidate_count: 0,
+         hydrated_count: 0,
+         prefiltered_count: 0,
+         result_count: 0
+       }}
     end
 
     def execute_with_stats(db_or_cursor, %__MODULE__{} = query, resource)
         when is_atom(resource) do
       bind_snapshot_if_needed(db_or_cursor, resource, fn ->
         %__MODULE__{} = query = normalize_domain(query, resource)
+        %Plan{} = plan = Planner.plan(query, resource)
 
-        with {:ok, raw_cursors, strategy} <-
-               stage1_narrow_with_stats(db_or_cursor, query, resource),
+        with raw_cursors = execute_narrowing(db_or_cursor, plan.narrowing, query.tenant, resource),
              candidate_count = length(raw_cursors),
-             {:ok, hydrated, hydrated_attrs} <- stage2_hydrate(raw_cursors, query, resource),
+             {:ok, hydrated} <-
+               stage2_hydrate(raw_cursors, query, resource, plan.hydration_attrs),
+             hydrated_count = length(hydrated),
              {:ok, prefiltered, residual_filter} <-
                stage3_prefilter(db_or_cursor, hydrated, query, resource),
+             prefiltered_count = length(prefiltered),
              {stage4_query, post_slice_query} <-
                partition_derived_work(query, residual_filter, resource),
              {:ok, enriched_and_filtered} <-
@@ -227,12 +239,14 @@ if Code.ensure_loaded?(Ash.DataLayer) do
              ordered = stage5_order_and_slice(enriched_and_filtered, query, resource),
              {:ok, post_enriched} <-
                attach_derived(db_or_cursor, ordered, post_slice_query, resource) do
-          projected = stage6_project(post_enriched, query, resource, hydrated_attrs)
+          projected = stage6_project(post_enriched, query, resource, plan.hydration_attrs)
 
           {:ok, projected,
            %{
-             narrowing_strategy: strategy,
+             narrowing_strategy: plan.strategy,
              candidate_count: candidate_count,
+             hydrated_count: hydrated_count,
+             prefiltered_count: prefiltered_count,
              result_count: length(projected)
            }}
         end
@@ -301,117 +315,71 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     # Stage 1: Index / Primary-Key / Unique-Identity Narrowing
     # ==========================================================================
 
-    defp stage1_narrow_with_stats(
-           _db_or_cursor,
-           %__MODULE__{filter: %Ash.Filter{expression: false}},
-           _res
-         ) do
-      {:ok, [], :empty}
+    defp execute_narrowing(_db_or_cursor, :empty, _tenant, _resource), do: []
+
+    defp execute_narrowing(db_or_cursor, :full_scan, tenant, resource) do
+      Indexer.all_cursors(db_or_cursor, resource, tenant)
     end
 
-    defp stage1_narrow_with_stats(
+    defp execute_narrowing(db_or_cursor, {:pk, pk_values}, tenant, resource) do
+      [pk_name | _] = Ash.Resource.Info.primary_key(resource)
+      pk_attr = Ash.Resource.Info.attribute(resource, pk_name)
+
+      pk_values
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq_by(&Codec.encode_pk_doc_id(pk_attr, &1))
+      |> Enum.flat_map(fn pk_val ->
+        case Indexer.fetch_cursor(db_or_cursor, resource, pk_val, tenant) do
+          {:ok, cursor} -> [{Codec.encode_pk_doc_id(pk_attr, pk_val), cursor}]
+          :none -> []
+        end
+      end)
+    end
+
+    defp execute_narrowing(
            db_or_cursor,
-           %__MODULE__{filter: filter, tenant: tenant},
+           {:identity, identity, key_map, lookup_tenant},
+           tenant,
            resource
          ) do
-      conjuncts = extract_top_level_conjuncts(filter)
+      case Indexer.lookup_by_identity(db_or_cursor, resource, identity, key_map, lookup_tenant) do
+        {:ok, doc_id} -> doc_ids_to_cursors(db_or_cursor, resource, MapSet.new([doc_id]), tenant)
+        :none -> []
+      end
+    end
 
-      if Enum.any?(conjuncts, &(&1 == false)) do
-        {:ok, [], :empty}
+    defp execute_narrowing(
+           db_or_cursor,
+           {:nested_fk, nested_fk, parent_vals, secondary_ops},
+           tenant,
+           resource
+         ) do
+      cursors =
+        fetch_nested_parent_cursors(db_or_cursor, resource, nested_fk, parent_vals, tenant)
+
+      if cursors == [] or secondary_ops == [] do
+        cursors
       else
-        {plan, strategy} = plan_narrowing_with_stats(db_or_cursor, resource, conjuncts, tenant)
+        case execute_secondary_ops(db_or_cursor, resource, secondary_ops, tenant) do
+          :empty ->
+            []
 
-        cursors =
-          case plan do
-            {:empty} ->
-              []
-
-            {:cursors, c} ->
-              c
-
-            {:doc_ids, doc_ids} ->
-              doc_ids_to_cursors(db_or_cursor, resource, doc_ids, tenant)
-
-            :full_scan ->
-              Indexer.all_cursors(db_or_cursor, resource, tenant)
-          end
-
-        {:ok, cursors, strategy}
+          {:doc_ids, allowed_ids} ->
+            Enum.filter(cursors, fn {doc_id, _} -> MapSet.member?(allowed_ids, doc_id) end)
+        end
       end
     end
 
-    defp plan_narrowing_with_stats(_db_or_cursor, _resource, [], _tenant),
-      do: {:full_scan, :full_scan}
-
-    defp plan_narrowing_with_stats(db_or_cursor, resource, conjuncts, tenant) do
-      case collect_predicates(conjuncts, resource) do
-        :contradiction ->
-          {{:empty}, :empty}
-
-        {eq_map, range_map} ->
-          [pk_name | _] = Ash.Resource.Info.primary_key(resource)
-          nested_fk = nested_foreign_key(resource)
-
-          cond do
-            # 1. Primary-key equality / `in` -> O(1) cursor fetch
-            Map.has_key?(eq_map, pk_name) ->
-              {resolve_pk_candidates(db_or_cursor, resource, Map.fetch!(eq_map, pk_name), tenant),
-               :pk}
-
-            # 2. Unconditional unique identity equality -> O(log N) B+Tree lookup
-            (identity_hit = try_unique_identity_lookup(db_or_cursor, resource, eq_map, tenant)) !=
-                :no_match ->
-              {identity_hit, :identity}
-
-            # 3. `nested_in` parent FK equality -> O(1) subtree jump
-            nested_fk != nil and Map.has_key?(eq_map, nested_fk) ->
-              parent_vals = Map.fetch!(eq_map, nested_fk)
-
-              nested_cursors =
-                fetch_nested_parent_cursors(db_or_cursor, resource, parent_vals, tenant)
-
-              plan =
-                intersect_cursors_with_secondary(
-                  db_or_cursor,
-                  resource,
-                  nested_cursors,
-                  eq_map,
-                  range_map,
-                  nested_fk,
-                  tenant
-                )
-
-              {plan, :nested_fk}
-
-            # 4. Secondary B+Tree equality, `in`, or composite prefix + range intersection
-            true ->
-              case intersect_secondary_indexes(
-                     db_or_cursor,
-                     resource,
-                     eq_map,
-                     range_map,
-                     nil,
-                     tenant
-                   ) do
-                :full_scan -> {:full_scan, :full_scan}
-                other -> {other, :secondary_index}
-              end
-          end
+    defp execute_narrowing(db_or_cursor, {:secondary_index, secondary_ops}, tenant, resource) do
+      case execute_secondary_ops(db_or_cursor, resource, secondary_ops, tenant) do
+        :empty -> []
+        {:doc_ids, doc_ids} -> doc_ids_to_cursors(db_or_cursor, resource, doc_ids, tenant)
       end
     end
 
-    defp nested_foreign_key(resource) do
-      case Info.nested_in(resource) do
-        %{foreign_key: fk} -> fk
-        _ -> nil
-      end
-    end
+    defp fetch_nested_parent_cursors(_db_or_cursor, _resource, _nested_fk, [], _tenant), do: []
 
-    defp fetch_nested_parent_cursors(_db_or_cursor, _resource, [], _tenant), do: []
-
-    defp fetch_nested_parent_cursors(db_or_cursor, resource, parent_vals, tenant) do
-      nested_fk = nested_foreign_key(resource)
-
+    defp fetch_nested_parent_cursors(db_or_cursor, resource, nested_fk, parent_vals, tenant) do
       parent_pk_attr =
         case Enum.find(Ash.Resource.Info.relationships(resource), fn rel ->
                rel.type == :belongs_to and rel.source_attribute == nested_fk
@@ -433,260 +401,40 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       |> Enum.flat_map(&Indexer.nested_cursors_for_parent(db_or_cursor, resource, &1, tenant))
     end
 
-    defp intersect_cursors_with_secondary(
-           _db_or_cursor,
-           _resource,
-           [],
-           _eq_map,
-           _range_map,
-           _skip_field,
-           _tenant
-         ) do
-      {:empty}
-    end
+    defp execute_secondary_ops(db_or_cursor, resource, ops, tenant) do
+      Enum.reduce_while(ops, nil, fn op, acc ->
+        ids = execute_secondary_op(db_or_cursor, resource, op, tenant)
 
-    defp intersect_cursors_with_secondary(
-           db_or_cursor,
-           resource,
-           cursors,
-           eq_map,
-           range_map,
-           skip_field,
-           tenant
-         ) do
-      case intersect_secondary_indexes(
-             db_or_cursor,
-             resource,
-             Map.delete(eq_map, skip_field),
-             range_map,
-             skip_field,
-             tenant
-           ) do
-        :full_scan ->
-          {:cursors, cursors}
-
-        {:empty} ->
-          {:empty}
-
-        {:doc_ids, allowed_ids} ->
-          narrowed =
-            Enum.filter(cursors, fn {doc_id, _} -> MapSet.member?(allowed_ids, doc_id) end)
-
-          if narrowed == [], do: {:empty}, else: {:cursors, narrowed}
-      end
-    end
-
-    defp resolve_pk_candidates(_db_or_cursor, _resource, [], _tenant), do: {:empty}
-
-    defp resolve_pk_candidates(db_or_cursor, resource, pk_values, tenant) do
-      [pk_name | _] = Ash.Resource.Info.primary_key(resource)
-      pk_attr = Ash.Resource.Info.attribute(resource, pk_name)
-
-      cursors =
-        pk_values
-        |> Enum.reject(&is_nil/1)
-        |> Enum.uniq_by(&Codec.encode_pk_doc_id(pk_attr, &1))
-        |> Enum.flat_map(fn pk_val ->
-          case Indexer.fetch_cursor(db_or_cursor, resource, pk_val, tenant) do
-            {:ok, cursor} -> [{Codec.encode_pk_doc_id(pk_attr, pk_val), cursor}]
-            :none -> []
+        merged =
+          case acc do
+            nil -> ids
+            {:doc_ids, prev} -> MapSet.intersection(prev, ids)
           end
-        end)
 
-      if cursors == [], do: {:empty}, else: {:cursors, cursors}
-    end
-
-    defp try_unique_identity_lookup(db_or_cursor, resource, eq_map, tenant) do
-      effective_tenant = resolve_effective_identity_tenant(resource, eq_map, tenant)
-      strategy = Ash.Resource.Info.multitenancy_strategy(resource)
-
-      unconditional_identities =
-        resource
-        |> Ash.Resource.Info.identities()
-        |> Enum.filter(fn id ->
-          tenant_ready? =
-            Map.get(id, :all_tenants?, false) or
-              strategy != :attribute or
-              not is_nil(effective_tenant)
-
-          tenant_ready? and is_nil(Map.get(id, :where)) and
-            Enum.all?(id.keys, fn k ->
-              case Map.get(eq_map, k) do
-                [single_non_nil] when not is_nil(single_non_nil) -> true
-                _ -> false
-              end
-            end)
-        end)
-
-      case unconditional_identities do
-        [] ->
-          :no_match
-
-        [identity | _] ->
-          key_map = Map.new(identity.keys, fn k -> {k, hd(Map.fetch!(eq_map, k))} end)
-          lookup_tenant = if strategy == :context, do: tenant, else: effective_tenant
-
-          case Indexer.lookup_by_identity(
-                 db_or_cursor,
-                 resource,
-                 identity,
-                 key_map,
-                 lookup_tenant
-               ) do
-            {:ok, doc_id} -> {:doc_ids, MapSet.new([doc_id])}
-            :none -> {:empty}
-          end
-      end
-    end
-
-    defp resolve_effective_identity_tenant(resource, eq_map, nil) do
-      if Ash.Resource.Info.multitenancy_strategy(resource) == :attribute do
-        tenant_attr = Ash.Resource.Info.multitenancy_attribute(resource)
-
-        case Map.get(eq_map, tenant_attr) do
-          [single_non_nil] when not is_nil(single_non_nil) -> single_non_nil
-          _ -> nil
-        end
-      else
-        nil
-      end
-    end
-
-    defp resolve_effective_identity_tenant(_resource, _eq_map, tenant), do: tenant
-
-    defp intersect_secondary_indexes(
-           db_or_cursor,
-           resource,
-           eq_map,
-           range_map,
-           skip_field,
-           tenant
-         ) do
-      resource
-      |> Info.indexes()
-      |> Enum.reject(fn %{fields: [first | _]} -> first == skip_field end)
-      |> Enum.reduce_while(:full_scan, fn index_spec, acc ->
-        case evaluate_index_spec(db_or_cursor, resource, index_spec, eq_map, range_map, tenant) do
-          :not_applicable ->
-            {:cont, acc}
-
-          ids when is_struct(ids, MapSet) ->
-            merged =
-              case acc do
-                :full_scan -> ids
-                {:doc_ids, prev} -> MapSet.intersection(prev, ids)
-              end
-
-            if MapSet.size(merged) == 0 do
-              {:halt, {:empty}}
-            else
-              {:cont, {:doc_ids, merged}}
-            end
+        if MapSet.size(merged) == 0 do
+          {:halt, :empty}
+        else
+          {:cont, {:doc_ids, merged}}
         end
       end)
     end
 
-    defp evaluate_index_spec(
-           db_or_cursor,
-           resource,
-           %{fields: [single_field]} = index_spec,
-           eq_map,
-           range_map,
-           tenant
-         ) do
-      cond do
-        Map.has_key?(eq_map, single_field) ->
-          eq_map
-          |> Map.fetch!(single_field)
-          |> Enum.reduce(MapSet.new(), fn val, acc ->
-            MapSet.union(
-              acc,
-              Indexer.lookup_secondary_eq(db_or_cursor, resource, index_spec, [val], tenant)
-            )
-          end)
-
-        Map.has_key?(range_map, single_field) ->
-          bounds = Map.fetch!(range_map, single_field)
-          Indexer.scan_secondary_range(db_or_cursor, resource, index_spec, bounds, tenant)
-
-        true ->
-          :not_applicable
-      end
+    defp execute_secondary_op(db_or_cursor, resource, {:eq, index_spec, val_lists}, tenant) do
+      Enum.reduce(val_lists, MapSet.new(), fn vals, acc ->
+        MapSet.union(
+          acc,
+          Indexer.lookup_secondary_eq(db_or_cursor, resource, index_spec, vals, tenant)
+        )
+      end)
     end
 
-    defp evaluate_index_spec(
-           db_or_cursor,
-           resource,
-           %{fields: fields} = index_spec,
-           eq_map,
-           range_map,
-           tenant
-         ) do
-      {prefix_fields, remaining} =
-        Enum.split_while(fields, fn f ->
-          match?([_single], Map.get(eq_map, f))
-        end)
-
-      prefix_vals = Enum.map(prefix_fields, fn f -> hd(Map.fetch!(eq_map, f)) end)
-
-      cond do
-        remaining == [] ->
-          Indexer.lookup_secondary_eq(db_or_cursor, resource, index_spec, prefix_vals, tenant)
-
-        true ->
-          next_field = hd(remaining)
-          base_spec = if prefix_vals == [], do: %{}, else: %{prefix: prefix_vals}
-
-          cond do
-            Map.has_key?(eq_map, next_field) and length(remaining) == 1 ->
-              eq_map
-              |> Map.fetch!(next_field)
-              |> Enum.reduce(MapSet.new(), fn val, acc ->
-                MapSet.union(
-                  acc,
-                  Indexer.lookup_secondary_eq(
-                    db_or_cursor,
-                    resource,
-                    index_spec,
-                    prefix_vals ++ [val],
-                    tenant
-                  )
-                )
-              end)
-
-            Map.has_key?(eq_map, next_field) ->
-              eq_map
-              |> Map.fetch!(next_field)
-              |> Enum.reduce(MapSet.new(), fn val, acc ->
-                range_spec = %{prefix: prefix_vals ++ [val], min: :unbounded, max: :unbounded}
-
-                MapSet.union(
-                  acc,
-                  Indexer.scan_secondary_range(
-                    db_or_cursor,
-                    resource,
-                    index_spec,
-                    range_spec,
-                    tenant
-                  )
-                )
-              end)
-
-            Map.has_key?(range_map, next_field) ->
-              range_spec =
-                base_spec
-                |> Map.merge(Map.fetch!(range_map, next_field))
-
-              Indexer.scan_secondary_range(db_or_cursor, resource, index_spec, range_spec, tenant)
-
-            prefix_vals != [] ->
-              range_spec = %{prefix: prefix_vals, min: :unbounded, max: :unbounded}
-              Indexer.scan_secondary_range(db_or_cursor, resource, index_spec, range_spec, tenant)
-
-            true ->
-              :not_applicable
-          end
-      end
+    defp execute_secondary_op(db_or_cursor, resource, {:range, index_spec, range_specs}, tenant) do
+      Enum.reduce(range_specs, MapSet.new(), fn range_spec, acc ->
+        MapSet.union(
+          acc,
+          Indexer.scan_secondary_range(db_or_cursor, resource, index_spec, range_spec, tenant)
+        )
+      end)
     end
 
     defp doc_ids_to_cursors(db_or_cursor, resource, doc_ids, tenant) do
@@ -700,668 +448,31 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end)
     end
 
-    # -- Filter Conjunct & Bound Extraction Helpers --
-
-    defp extract_top_level_conjuncts(nil), do: []
-    defp extract_top_level_conjuncts(%Ash.Filter{expression: expr}), do: split_and(expr)
-    defp extract_top_level_conjuncts(expr), do: split_and(expr)
-
-    defp split_and(nil), do: []
-    defp split_and(true), do: []
-    defp split_and(%Ash.Filter{expression: expr}), do: split_and(expr)
-
-    defp split_and(%BooleanExpression{op: :and, left: l, right: r}),
-      do: split_and(l) ++ split_and(r)
-
-    defp split_and(other), do: [other]
-
-    defp collect_predicates(conjuncts, resource) do
-      Enum.reduce_while(conjuncts, {%{}, %{}}, fn node, {eq_acc, range_acc} ->
-        case extract_predicate(node) do
-          {:eq, col, val} ->
-            case merge_eq(eq_acc, col, [val], Ash.Resource.Info.attribute(resource, col)) do
-              :contradiction -> {:halt, :contradiction}
-              next_eq -> {:cont, {next_eq, range_acc}}
-            end
-
-          {:in, col, vals} ->
-            case merge_eq(eq_acc, col, vals, Ash.Resource.Info.attribute(resource, col)) do
-              :contradiction -> {:halt, :contradiction}
-              next_eq -> {:cont, {next_eq, range_acc}}
-            end
-
-          {:range, col, bound_side, bound} ->
-            case merge_range(
-                   range_acc,
-                   col,
-                   bound_side,
-                   bound,
-                   Ash.Resource.Info.attribute(resource, col)
-                 ) do
-              :contradiction -> {:halt, :contradiction}
-              next_range -> {:cont, {eq_acc, next_range}}
-            end
-
-          :skip ->
-            {:cont, {eq_acc, range_acc}}
-        end
-      end)
-    end
-
-    defp extract_predicate(%Eq{left: left, right: right}) do
-      cond do
-        local_attr_ref?(left) and literal_value?(right) and not is_nil(right) ->
-          {:eq, attr_ref_name(left), right}
-
-        local_attr_ref?(right) and literal_value?(left) and not is_nil(left) ->
-          {:eq, attr_ref_name(right), left}
-
-        true ->
-          :skip
-      end
-    end
-
-    defp extract_predicate(%In{left: left, right: right}) do
-      if local_attr_ref?(left) and is_enum_of_literals?(right) do
-        vals = Enum.to_list(right)
-        if Enum.any?(vals, &is_nil/1), do: :skip, else: {:in, attr_ref_name(left), vals}
-      else
-        :skip
-      end
-    end
-
-    defp extract_predicate(%GreaterThan{left: left, right: right}) do
-      cond do
-        local_attr_ref?(left) and literal_value?(right) and not is_nil(right) ->
-          {:range, attr_ref_name(left), :min, {:exclusive, right}}
-
-        local_attr_ref?(right) and literal_value?(left) and not is_nil(left) ->
-          {:range, attr_ref_name(right), :max, {:exclusive, left}}
-
-        true ->
-          :skip
-      end
-    end
-
-    defp extract_predicate(%GreaterThanOrEqual{left: left, right: right}) do
-      cond do
-        local_attr_ref?(left) and literal_value?(right) and not is_nil(right) ->
-          {:range, attr_ref_name(left), :min, {:inclusive, right}}
-
-        local_attr_ref?(right) and literal_value?(left) and not is_nil(left) ->
-          {:range, attr_ref_name(right), :max, {:inclusive, left}}
-
-        true ->
-          :skip
-      end
-    end
-
-    defp extract_predicate(%LessThan{left: left, right: right}) do
-      cond do
-        local_attr_ref?(left) and literal_value?(right) and not is_nil(right) ->
-          {:range, attr_ref_name(left), :max, {:exclusive, right}}
-
-        local_attr_ref?(right) and literal_value?(left) and not is_nil(left) ->
-          {:range, attr_ref_name(right), :min, {:exclusive, left}}
-
-        true ->
-          :skip
-      end
-    end
-
-    defp extract_predicate(%LessThanOrEqual{left: left, right: right}) do
-      cond do
-        local_attr_ref?(left) and literal_value?(right) and not is_nil(right) ->
-          {:range, attr_ref_name(left), :max, {:inclusive, right}}
-
-        local_attr_ref?(right) and literal_value?(left) and not is_nil(left) ->
-          {:range, attr_ref_name(right), :min, {:inclusive, left}}
-
-        true ->
-          :skip
-      end
-    end
-
-    defp extract_predicate(_other), do: :skip
-
-    defp local_attr_ref?(%Ref{relationship_path: [], attribute: %Attribute{}}), do: true
-
-    defp local_attr_ref?(%Ref{relationship_path: [], attribute: attr}) when is_atom(attr),
-      do: true
-
-    defp local_attr_ref?(_), do: false
-
-    defp attr_ref_name(%Ref{attribute: %Attribute{name: name}}), do: name
-    defp attr_ref_name(%Ref{attribute: name}) when is_atom(name), do: name
-
-    defp literal_value?(%Ref{}), do: false
-    defp literal_value?(%Parent{}), do: false
-    defp literal_value?(%Ash.Query.Call{}), do: false
-    defp literal_value?(%BooleanExpression{}), do: false
-    defp literal_value?(%Not{}), do: false
-    defp literal_value?(%Ash.Query.Exists{}), do: false
-
-    defp literal_value?(val) when is_struct(val) do
-      not Ash.Expr.expr?(val)
-    end
-
-    defp literal_value?(_val), do: true
-
-    defp is_enum_of_literals?(%MapSet{} = set), do: Enum.all?(set, &literal_value?/1)
-    defp is_enum_of_literals?(list) when is_list(list), do: Enum.all?(list, &literal_value?/1)
-    defp is_enum_of_literals?(%Range{}), do: true
-    defp is_enum_of_literals?(_), do: false
-
-    @min_i64 -9_223_372_036_854_775_808
-    @max_i64 9_223_372_036_854_775_807
-    @max_u64 18_446_744_073_709_551_615
-
-    defp indexable_literal?(%Attribute{type: type, constraints: constraints} = attr, val) do
-      {kind, _} = Codec.unwrap_type(type, constraints)
-
-      kind_compatible? =
-        case kind do
-          :integer ->
-            is_integer(val) and val >= @min_i64 and val <= @max_i64
-
-          :unsigned_integer ->
-            is_integer(val) and val >= 0 and val <= @max_u64
-
-          :float ->
-            is_float(val) or is_integer(val) or is_struct(val, Decimal)
-
-          :decimal ->
-            is_struct(val, Decimal) or is_integer(val) or is_float(val) or is_binary(val)
-
-          _ ->
-            true
-        end
-
-      if kind_compatible? do
-        Xitdb.Fallback.try_run(
-          :ash_index_key_encode,
-          %{attribute: attr.name},
-          fn ->
-            _ = Codec.encode_scalar_key(attr, val)
-            true
-          end,
-          fn -> false end
-        )
-      else
-        false
-      end
-    end
-
-    defp merge_eq(eq_acc, _col, _vals, nil), do: eq_acc
-
-    defp merge_eq(eq_acc, col, vals, %Attribute{} = attr) do
-      clean_vals = Enum.reject(vals, &is_nil/1)
-
-      if clean_vals != [] and not Enum.all?(clean_vals, &indexable_literal?(attr, &1)) do
-        eq_acc
-      else
-        unique_vals = Enum.uniq_by(clean_vals, &Codec.encode_scalar_key(attr, &1))
-
-        case Map.fetch(eq_acc, col) do
-          :error ->
-            if unique_vals == [], do: :contradiction, else: Map.put(eq_acc, col, unique_vals)
-
-          {:ok, existing} ->
-            existing_keys = MapSet.new(existing, &Codec.encode_scalar_key(attr, &1))
-
-            intersected =
-              Enum.filter(unique_vals, fn v ->
-                MapSet.member?(existing_keys, Codec.encode_scalar_key(attr, v))
-              end)
-
-            if intersected == [], do: :contradiction, else: Map.put(eq_acc, col, intersected)
-        end
-      end
-    end
-
-    defp merge_range(range_acc, _col, _side, _bound, nil), do: range_acc
-
-    defp merge_range(range_acc, col, bound_side, {_kind, bound_val} = bound, %Attribute{} = attr) do
-      if not indexable_literal?(attr, bound_val) do
-        range_acc
-      else
-        current = Map.get(range_acc, col, %{min: :unbounded, max: :unbounded})
-
-        tightened =
-          case bound_side do
-            :min -> %{current | min: tighter_min(current.min, bound, attr)}
-            :max -> %{current | max: tighter_max(current.max, bound, attr)}
-          end
-
-        if range_contradiction?(tightened.min, tightened.max, attr) do
-          :contradiction
-        else
-          Map.put(range_acc, col, tightened)
-        end
-      end
-    end
-
-    defp tighter_min(:unbounded, new, _attr), do: new
-
-    defp tighter_min({k1, v1} = b1, {k2, v2} = b2, attr) do
-      key1 = Codec.encode_scalar_key(attr, v1)
-      key2 = Codec.encode_scalar_key(attr, v2)
-
-      cond do
-        key1 > key2 -> b1
-        key2 > key1 -> b2
-        k1 == :exclusive -> b1
-        k2 == :exclusive -> b2
-        true -> b1
-      end
-    end
-
-    defp tighter_max(:unbounded, new, _attr), do: new
-
-    defp tighter_max({k1, v1} = b1, {k2, v2} = b2, attr) do
-      key1 = Codec.encode_scalar_key(attr, v1)
-      key2 = Codec.encode_scalar_key(attr, v2)
-
-      cond do
-        key1 < key2 -> b1
-        key2 < key1 -> b2
-        k1 == :exclusive -> b1
-        k2 == :exclusive -> b2
-        true -> b1
-      end
-    end
-
-    defp range_contradiction?(:unbounded, _max, _attr), do: false
-    defp range_contradiction?(_min, :unbounded, _attr), do: false
-
-    defp range_contradiction?({k1, v1}, {k2, v2}, attr) do
-      key1 = Codec.encode_scalar_key(attr, v1)
-      key2 = Codec.encode_scalar_key(attr, v2)
-      key1 > key2 or (key1 == key2 and (k1 == :exclusive or k2 == :exclusive))
-    end
-
     # ==========================================================================
     # Stage 2: Cursor Hydration & Attribute Multitenancy Enforcement
     # ==========================================================================
 
-    defp stage2_hydrate(raw_cursors, %__MODULE__{tenant: tenant} = query, resource) do
+    defp stage2_hydrate(raw_cursors, %__MODULE__{tenant: tenant}, resource, only_attrs) do
       strategy = Ash.Resource.Info.multitenancy_strategy(resource)
       global? = Ash.Resource.Info.multitenancy_global?(resource)
       tenant_attr = Ash.Resource.Info.multitenancy_attribute(resource)
-      only_attrs = needed_attributes_for_hydration(query, resource, tenant_attr)
       read_plan = Codec.compile_read_plan(resource, only_attrs, tenant)
 
-      result =
-        raw_cursors
-        |> Enum.reduce_while({:ok, []}, fn {_doc_id, cursor}, {:ok, acc} ->
-          case Codec.from_cursor_fast(read_plan, cursor, tenant) do
-            {:ok, record} ->
-              if Codec.matches_attribute_tenant?(record, strategy, tenant_attr, global?, tenant) do
-                {:cont, {:ok, [record | acc]}}
-              else
-                {:cont, {:ok, acc}}
-              end
-
-            {:error, _} = err ->
-              {:halt, err}
-          end
-        end)
-        |> reverse_ok()
-
-      case result do
-        {:ok, hydrated} -> {:ok, hydrated, only_attrs}
-        {:error, _} = err -> err
-      end
-    end
-
-    defp needed_attributes_for_hydration(%__MODULE__{select: nil}, _resource, _tenant_attr),
-      do: :all
-
-    defp needed_attributes_for_hydration(
-           %__MODULE__{aggregates: [_ | _]},
-           _resource,
-           _tenant_attr
-         ),
-         do: :all
-
-    defp needed_attributes_for_hydration(
-           %__MODULE__{select: select} = query,
-           resource,
-           tenant_attr
-         )
-         when is_list(select) do
-      resolve_hydration_attributes(query, select, resource, tenant_attr)
-    end
-
-    defp resolve_hydration_attributes(query, select, resource, tenant_attr) do
-      has_exists_or_parent? =
-        query.filter != nil and
-          Ash.Filter.find(query.filter, fn
-            %Ash.Query.Exists{} -> true
-            %Parent{} -> true
-            _ -> false
-          end) != nil
-
-      if has_exists_or_parent? do
-        :all
-      else
-        pk_fields = Ash.Resource.Info.primary_key(resource)
-
-        always_selected =
-          resource
-          |> Ash.Resource.Info.attributes()
-          |> Enum.filter(&Map.get(&1, :always_select?, false))
-          |> Enum.map(& &1.name)
-
-        rel_source_attrs =
-          resource
-          |> Ash.Resource.Info.relationships()
-          |> Enum.map(& &1.source_attribute)
-          |> Enum.reject(&is_nil/1)
-
-        tenant_attrs = if is_nil(tenant_attr), do: [], else: [tenant_attr]
-
-        base_set =
-          MapSet.new(select ++ pk_fields ++ always_selected ++ rel_source_attrs ++ tenant_attrs)
-          |> collect_expr_ref_names(query.filter)
-          |> collect_sort_or_distinct_names(query.sort)
-          |> collect_sort_or_distinct_names(query.distinct)
-          |> collect_sort_or_distinct_names(query.distinct_sort)
-
-        {extra_calcs, has_extra_agg?} =
-          collect_extra_calcs_and_aggs(query.filter, [
-            query.sort,
-            query.distinct,
-            query.distinct_sort
-          ])
-
-        if has_extra_agg? do
-          :all
-        else
-          expand_hydration_deps(
-            query.calculations ++ extra_calcs,
-            base_set,
-            MapSet.new(),
-            MapSet.new(),
-            query,
-            resource
-          )
-        end
-      end
-    end
-
-    defp expand_hydration_deps([], acc_set, visited_calcs, checked_atoms, query, resource) do
-      unchecked_atoms =
-        acc_set
-        |> Enum.filter(fn item -> is_atom(item) and not MapSet.member?(checked_atoms, item) end)
-
-      if unchecked_atoms == [] do
-        acc_set
-      else
-        next_checked = Enum.reduce(unchecked_atoms, checked_atoms, &MapSet.put(&2, &1))
-
-        has_agg? =
-          Enum.any?(unchecked_atoms, &(Ash.Resource.Info.aggregate(resource, &1) != nil))
-
-        if has_agg? do
-          :all
-        else
-          atom_calcs_res =
-            Enum.reduce_while(unchecked_atoms, {:ok, []}, fn atom, {:ok, acc} ->
-              case Ash.Resource.Info.calculation(resource, atom) do
-                nil ->
-                  {:cont, {:ok, acc}}
-
-                res_calc ->
-                  case synthetic_query_calc(res_calc, query, resource) do
-                    {:ok, entry} -> {:cont, {:ok, [entry | acc]}}
-                    :error -> {:halt, :error}
-                  end
-              end
-            end)
-
-          case atom_calcs_res do
-            :error ->
-              :all
-
-            {:ok, []} ->
-              acc_set
-
-            {:ok, rev_calcs} ->
-              expand_hydration_deps(
-                Enum.reverse(rev_calcs),
-                acc_set,
-                visited_calcs,
-                next_checked,
-                query,
-                resource
-              )
-          end
-        end
-      end
-    end
-
-    defp expand_hydration_deps(
-           [entry | rest],
-           acc_set,
-           visited_calcs,
-           checked_atoms,
-           query,
-           resource
-         ) do
-      {calc, expr} =
-        case entry do
-          {%Calculation{} = c, e} -> {c, e}
-          %Calculation{} = c -> {c, nil}
-        end
-
-      dedup_key = {calc.name, calc.load, calc.module, calc.opts, calc.context, not is_nil(expr)}
-
-      if MapSet.member?(visited_calcs, dedup_key) do
-        expand_hydration_deps(rest, acc_set, visited_calcs, checked_atoms, query, resource)
-      else
-        next_visited = MapSet.put(visited_calcs, dedup_key)
-
-        next_acc =
-          acc_set
-          |> add_calc_key(calc.name)
-          |> add_calc_keys(List.wrap(calc.load))
-          |> add_calc_keys(List.wrap(calc.required_loads))
-          |> add_calc_keys(List.wrap(calc.select))
-          |> add_calc_keys(calc_module_load_and_select(calc, query, resource))
-          |> collect_calc_opts_expr_refs(calc.opts)
-
-        eff_expr = resolve_calc_expr(calc, expr)
-
-        cond do
-          is_nil(eff_expr) and calc.module != Ash.Resource.Calculation.Expression ->
-            :all
-
-          is_nil(eff_expr) ->
-            {opt_calcs, opt_agg?} =
-              extract_expr_calcs_and_aggs(
-                if(is_list(calc.opts), do: Keyword.get(calc.opts, :expr), else: nil)
-              )
-
-            if opt_agg? do
-              :all
+      raw_cursors
+      |> Enum.reduce_while({:ok, []}, fn {_doc_id, cursor}, {:ok, acc} ->
+        case Codec.from_cursor_fast(read_plan, cursor, tenant) do
+          {:ok, record} ->
+            if Codec.matches_attribute_tenant?(record, strategy, tenant_attr, global?, tenant) do
+              {:cont, {:ok, [record | acc]}}
             else
-              expand_hydration_deps(
-                opt_calcs ++ rest,
-                next_acc,
-                next_visited,
-                checked_atoms,
-                query,
-                resource
-              )
+              {:cont, {:ok, acc}}
             end
 
-          true ->
-            {nested_calcs, nested_agg?} = extract_expr_calcs_and_aggs(eff_expr)
-
-            if nested_agg? do
-              :all
-            else
-              next_acc = collect_expr_ref_names(next_acc, eff_expr)
-
-              expand_hydration_deps(
-                nested_calcs ++ rest,
-                next_acc,
-                next_visited,
-                checked_atoms,
-                query,
-                resource
-              )
-            end
+          {:error, _} = err ->
+            {:halt, err}
         end
-      end
-    end
-
-    defp resolve_calc_expr(%Calculation{} = calc, expr) do
-      cond do
-        expr != nil ->
-          expr
-
-        calc.module == Ash.Resource.Calculation.Expression ->
-          if is_list(calc.opts), do: Keyword.get(calc.opts, :expr), else: nil
-
-        has_calc_expression?(calc.module) ->
-          Ash.Resource.Calculation.expression(calc.module, calc.opts, calc.context)
-
-        true ->
-          nil
-      end
-    end
-
-    defp has_calc_expression?(mod) when is_atom(mod) and not is_nil(mod) do
-      if function_exported?(mod, :has_expression?, 0) do
-        Ash.Resource.Calculation.has_expression?(mod)
-      else
-        function_exported?(mod, :expression, 2)
-      end
-    end
-
-    defp has_calc_expression?(_mod), do: false
-
-    defp calc_module_load_and_select(%Calculation{module: mod} = calc, query, resource)
-         when is_atom(mod) and not is_nil(mod) do
-      if function_exported?(mod, :load, 3) or function_exported?(mod, :select, 3) do
-        ash_query = Ash.Query.new(resource) |> Ash.Query.set_tenant(query.tenant)
-
-        loads =
-          if function_exported?(mod, :load, 3) do
-            Xitdb.Fallback.try_run(
-              :ash_calculation_load,
-              %{resource: resource, calculation: mod},
-              fn ->
-                mod
-                |> Ash.Resource.Calculation.load(ash_query, calc.opts, calc.context)
-                |> List.wrap()
-              end,
-              fn -> [] end
-            )
-          else
-            []
-          end
-
-        selects =
-          if function_exported?(mod, :select, 3) do
-            Xitdb.Fallback.try_run(
-              :ash_calculation_select,
-              %{resource: resource, calculation: mod},
-              fn -> mod.select(ash_query, calc.opts, calc.context) |> List.wrap() end,
-              fn -> [] end
-            )
-          else
-            []
-          end
-
-        loads ++ selects
-      else
-        []
-      end
-    end
-
-    defp calc_module_load_and_select(_calc, _query, _resource), do: []
-
-    defp synthetic_query_calc(%Ash.Resource.Calculation{} = res_calc, query, resource) do
-      case Calculation.from_resource_calculation(
-             resource,
-             res_calc,
-             source_context: query.context || %{}
-           ) do
-        {:ok, %Calculation{} = calc} ->
-          updated_ctx = %{
-            calc.context
-            | resource: resource,
-              domain: query.domain,
-              tenant: query.tenant || calc.context.tenant
-          }
-
-          updated_calc = %Calculation{
-            calc
-            | load: res_calc.load,
-              context: updated_ctx
-          }
-
-          {:ok, {updated_calc, nil}}
-
-        {:error, _} ->
-          :error
-      end
-    end
-
-    defp collect_extra_calcs_and_aggs(filter, sort_lists) do
-      {filter_calcs, filter_agg?} = extract_expr_calcs_and_aggs(filter)
-
-      Enum.reduce(sort_lists, {filter_calcs, filter_agg?}, fn
-        items, {calcs_acc, agg_acc?} when is_list(items) ->
-          Enum.reduce(items, {calcs_acc, agg_acc?}, fn item, {c_acc, a_acc?} ->
-            key =
-              case item do
-                {k, _dir} -> k
-                k -> k
-              end
-
-            case key do
-              %Calculation{} = calc -> {[{calc, nil} | c_acc], a_acc?}
-              %Aggregate{} -> {c_acc, true}
-              _ -> {c_acc, a_acc?}
-            end
-          end)
-
-        _other, acc ->
-          acc
       end)
-    end
-
-    defp extract_expr_calcs_and_aggs(nil), do: {[], false}
-
-    defp extract_expr_calcs_and_aggs(%Ash.Filter{expression: expr}),
-      do: extract_expr_calcs_and_aggs(expr)
-
-    defp extract_expr_calcs_and_aggs(expr) do
-      expr
-      |> Ash.Filter.list_refs()
-      |> Enum.reduce({[], false}, fn
-        %Ref{attribute: %Calculation{} = calc}, {calcs, agg?} ->
-          {opt_calcs, opt_agg?} =
-            extract_expr_calcs_and_aggs(
-              if(is_list(calc.opts), do: Keyword.get(calc.opts, :expr), else: nil)
-            )
-
-          {[{calc, nil} | opt_calcs ++ calcs], agg? or opt_agg?}
-
-        %Ref{attribute: %Aggregate{}}, {calcs, _agg?} ->
-          {calcs, true}
-
-        _, acc ->
-          acc
-      end)
-    end
-
-    defp add_calc_keys(set, keys) do
-      Enum.reduce(keys, set, &add_calc_key(&2, &1))
+      |> reverse_ok()
     end
 
     # ==========================================================================
@@ -1773,10 +884,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     defp partition_derived_work(%__MODULE__{} = query, residual_filter, _resource) do
       seed_names =
         MapSet.new()
-        |> collect_expr_ref_names(residual_filter)
-        |> collect_sort_or_distinct_names(query.sort)
-        |> collect_sort_or_distinct_names(query.distinct)
-        |> collect_sort_or_distinct_names(query.distinct_sort)
+        |> Planner.collect_expr_ref_names(residual_filter)
+        |> Planner.collect_sort_or_distinct_names(query.sort)
+        |> Planner.collect_sort_or_distinct_names(query.distinct)
+        |> Planner.collect_sort_or_distinct_names(query.distinct_sort)
 
       needed = expand_calc_dependencies(seed_names, query.calculations)
 
@@ -1804,76 +915,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
-    defp collect_expr_ref_names(acc, nil), do: acc
-
-    defp collect_expr_ref_names(acc, %Ash.Filter{expression: expr}),
-      do: collect_expr_ref_names(acc, expr)
-
-    defp collect_expr_ref_names(acc, expr) do
-      refs =
-        Ash.Filter.list_refs(expr)
-
-      Enum.reduce(refs, acc, fn
-        %Ref{attribute: %Calculation{name: name, load: load, opts: opts}}, set ->
-          set
-          |> add_calc_key(name)
-          |> add_calc_key(load)
-          |> collect_calc_opts_expr_refs(opts)
-
-        %Ref{attribute: %Aggregate{name: name, load: load}}, set ->
-          set |> add_calc_key(name) |> add_calc_key(load)
-
-        %Ref{relationship_path: path, attribute: %Attribute{name: name}}, set
-        when path in [[], nil] ->
-          MapSet.put(set, name)
-
-        %Ref{relationship_path: path, attribute: name}, set
-        when path in [[], nil] and is_atom(name) ->
-          MapSet.put(set, name)
-
-        _, set ->
-          set
-      end)
-    end
-
-    defp collect_sort_or_distinct_names(acc, nil), do: acc
-
-    defp collect_sort_or_distinct_names(acc, items) when is_list(items) do
-      Enum.reduce(items, acc, fn
-        {key, _dir}, set -> add_sort_key_names(set, key)
-        key, set -> add_sort_key_names(set, key)
-      end)
-    end
-
-    defp add_sort_key_names(set, name) when is_atom(name), do: add_calc_key(set, name)
-    defp add_sort_key_names(set, %Attribute{name: name}), do: MapSet.put(set, name)
-
-    defp add_sort_key_names(set, %Calculation{name: name, load: load, opts: opts}) do
-      set
-      |> add_calc_key(name)
-      |> add_calc_key(load)
-      |> collect_calc_opts_expr_refs(opts)
-    end
-
-    defp add_sort_key_names(set, %Aggregate{name: name, load: load}) do
-      set |> add_calc_key(name) |> add_calc_key(load)
-    end
-
-    defp add_sort_key_names(set, _other), do: set
-
-    defp collect_calc_opts_expr_refs(set, opts) when is_list(opts) do
-      case Keyword.get(opts, :expr) do
-        nil -> set
-        inner_expr -> collect_expr_ref_names(set, inner_expr)
-      end
-    end
-
-    defp collect_calc_opts_expr_refs(set, _opts), do: set
-
-    defp add_calc_key(set, nil), do: set
-    defp add_calc_key(set, key) when is_atom(key) or is_tuple(key), do: MapSet.put(set, key)
-    defp add_calc_key(set, _other), do: set
-
     defp expand_calc_dependencies(needed_set, calculations) do
       Enum.reduce_while(calculations, {:cont, needed_set}, fn {calc, expr}, {_, acc} ->
         needed? =
@@ -1888,7 +929,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
             {:halt, :all}
 
           true ->
-            {:cont, {:cont, collect_expr_ref_names(acc, expr)}}
+            {:cont, {:cont, Planner.collect_expr_ref_names(acc, expr)}}
         end
       end)
       |> case do
@@ -2610,7 +1651,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
            pair_attr
          ) do
       [pk_name | _] = Ash.Resource.Info.primary_key(dest_res)
-      nested_fk = nested_foreign_key(dest_res)
+      nested_fk = Planner.nested_foreign_key(dest_res)
       dest_attr_def = Ash.Resource.Info.attribute(dest_res, dest_attr)
       effective_pair_attr = pair_attr || dest_attr_def
 
@@ -2623,13 +1664,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
             Indexer.all_cursors(dest_db, dest_res, tenant)
 
           dest_attr == pk_name ->
-            case resolve_pk_candidates(dest_db, dest_res, values, tenant) do
-              {:cursors, found} -> found
-              {:empty} -> []
-            end
+            execute_narrowing(dest_db, {:pk, values}, tenant, dest_res)
 
           nested_fk != nil and dest_attr == nested_fk ->
-            fetch_nested_parent_cursors(dest_db, dest_res, values, tenant)
+            fetch_nested_parent_cursors(dest_db, dest_res, nested_fk, values, tenant)
 
           true ->
             case find_leading_index(dest_res, dest_attr) do
@@ -2666,8 +1704,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
             end
         end
 
-      with {:ok, hydrated, _hydrated_attrs} <-
-             stage2_hydrate(cursors, %__MODULE__{tenant: tenant}, dest_res) do
+      with {:ok, hydrated} <-
+             stage2_hydrate(cursors, %__MODULE__{tenant: tenant}, dest_res, :all) do
         allowed = MapSet.new(values, &join_key_value(effective_pair_attr, &1))
 
         {:ok,
