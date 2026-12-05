@@ -10,7 +10,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     Stage 6 `select` field masking.
     """
 
-    alias Ash.Actions.Sort
     alias Ash.Query.Aggregate
     alias Ash.Query.BooleanExpression
     alias Ash.Query.Calculation
@@ -24,6 +23,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     alias Xitdb.Ash.Query.Expressions
     alias Xitdb.Ash.Query.Planner
     alias Xitdb.Ash.Query.Planner.Plan
+    alias Xitdb.Ash.Query.PostProcess
     alias Xitdb.Ash.Query.Relations
     alias Xitdb.Ash.Store
 
@@ -2475,121 +2475,27 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       if is_map(merged_shared), do: Map.put(merged, :shared, merged_shared), else: merged
     end
 
-    defp cast_calculation_output(_calc, nil), do: {:ok, nil}
-    defp cast_calculation_output(%Calculation{type: nil}, raw), do: {:ok, raw}
+    defp cast_calculation_output(calc, raw), do: PostProcess.cast_calculation_output(calc, raw)
 
-    defp cast_calculation_output(%Calculation{type: type, constraints: constraints}, raw) do
-      case Ash.Type.cast_input(type, raw, constraints || []) do
-        {:ok, casted} -> {:ok, casted}
-        _ -> {:ok, raw}
-      end
-    end
+    defp zip_calculation_values(records, calc, values),
+      do: PostProcess.zip_calculation_values(records, calc, values)
 
-    defp zip_calculation_values(records, calc, values) do
-      records
-      |> Enum.zip(values)
-      |> Enum.map(fn {record, val} -> put_calculation_result(record, calc, val) end)
-    end
-
-    defp put_calculation_result(record, %Calculation{load: load_key, name: name}, value) do
-      calcs = record |> Map.get(:calculations, %{}) |> Map.put(name, value)
-      record = Map.put(record, :calculations, calcs)
-
-      cond do
-        not is_nil(load_key) and is_atom(load_key) ->
-          Map.put(record, load_key, value)
-
-        is_atom(name) and Map.has_key?(record, name) ->
-          Map.put(record, name, value)
-
-        true ->
-          record
-      end
-    end
+    defp put_calculation_result(record, calc, value),
+      do: PostProcess.put_calculation_result(record, calc, value)
 
     # ==========================================================================
     # Stage 5: Distinct, Ordering, Offset & Limit
     # ==========================================================================
 
-    defp stage5_order_and_slice([], _query, _resource), do: []
-
-    defp stage5_order_and_slice(records, %__MODULE__{} = query, resource) do
-      opts = [
-        domain: query.domain,
-        tenant: query.tenant,
-        actor: get_in_query_context(query, :actor),
-        rekey?: false
-      ]
-
-      records
-      |> apply_distinct_and_sort(query.sort, query.distinct, query.distinct_sort, opts, resource)
-      |> apply_offset(query.offset)
-      |> apply_limit(query.limit)
-    end
-
-    defp apply_distinct_and_sort(records, sort, distinct, distinct_sort, opts, _resource) do
-      if distinct in [nil, []] do
-        apply_optional_sort(records, sort, opts)
-      else
-        if distinct_sort in [nil, []] do
-          records
-          |> apply_optional_sort(sort, opts)
-          |> Sort.runtime_distinct(distinct, opts)
-        else
-          records
-          |> apply_optional_sort(distinct_sort, opts)
-          |> Sort.runtime_distinct(distinct, opts)
-          |> apply_optional_sort(sort, opts)
-        end
-      end
-    end
-
-    defp apply_offset(records, nil), do: records
-    defp apply_offset(records, offset) when is_integer(offset), do: Enum.drop(records, offset)
-
-    defp apply_limit(records, nil), do: records
-    defp apply_limit(records, limit) when is_integer(limit), do: Enum.take(records, limit)
+    defp stage5_order_and_slice(records, query, resource),
+      do: PostProcess.order_and_slice(records, query, resource)
 
     # ==========================================================================
     # Stage 6: Field Projection Masking
     # ==========================================================================
 
-    defp stage6_project([], _query, _resource, _hydrated_attrs), do: []
-
-    defp stage6_project(records, %__MODULE__{select: nil}, _resource, _hydrated_attrs),
-      do: records
-
-    defp stage6_project(records, %__MODULE__{select: select}, resource, hydrated_attrs)
-         when is_list(select) do
-      pk_fields = Ash.Resource.Info.primary_key(resource)
-
-      always_selected =
-        resource
-        |> Ash.Resource.Info.attributes()
-        |> Enum.filter(&Map.get(&1, :always_select?, false))
-        |> Enum.map(& &1.name)
-
-      keep_set = MapSet.new(select ++ pk_fields ++ always_selected)
-
-      to_mask =
-        resource
-        |> Ash.Resource.Info.attributes()
-        |> Enum.map(& &1.name)
-        |> Enum.filter(fn name ->
-          not MapSet.member?(keep_set, name) and
-            (hydrated_attrs == :all or MapSet.member?(hydrated_attrs, name))
-        end)
-
-      if to_mask == [] do
-        records
-      else
-        Enum.map(records, fn record ->
-          Enum.reduce(to_mask, record, fn field, acc ->
-            Map.put(acc, field, %Ash.NotLoaded{type: :attribute, field: field})
-          end)
-        end)
-      end
-    end
+    defp stage6_project(records, query, resource, hydrated_attrs),
+      do: PostProcess.project(records, query, resource, hydrated_attrs)
 
     # ==========================================================================
     # Shared Utilities
@@ -2628,11 +2534,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       Ash.Filter.Runtime.filter_matches(domain, records, filter, opts)
     end
 
-    defp apply_optional_sort(records, nil, _opts), do: records
-
-    defp apply_optional_sort(records, sort, opts) do
-      Sort.runtime_sort(records, sort, Keyword.put_new(opts, :rekey?, false))
-    end
+    defp apply_optional_sort(records, sort, opts),
+      do: PostProcess.apply_optional_sort(records, sort, opts)
 
     defp index_records_by_pk(records, resource),
       do: Relations.index_records_by_pk(records, resource)
