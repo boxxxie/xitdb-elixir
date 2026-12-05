@@ -14,7 +14,10 @@ if [ -z "${SHARD_FILES:-}" ]; then
   case "${SHARD_NAME}" in
     mutator)      SHARD_FILES="lib/xitdb/ash/mutator.ex" ;;
     query)        SHARD_FILES="lib/xitdb/ash/query.ex" ;;
-    query_helpers) SHARD_FILES="lib/xitdb/ash/query/planner.ex,lib/xitdb/ash/query/aggregates.ex,lib/xitdb/ash/query/relations.ex,lib/xitdb/ash/query/expressions.ex,lib/xitdb/ash/query/post_process.ex" ;;
+    query_helpers)
+      SHARD_FILES="lib/xitdb/ash/query/planner.ex,lib/xitdb/ash/query/aggregates.ex,lib/xitdb/ash/query/relations.ex,lib/xitdb/ash/query/expressions.ex,lib/xitdb/ash/query/post_process.ex"
+      : "${MUEX_TEST_PATHS:=test/xitdb/ash/query/*_test.exs}"
+      ;;
     cursor)       SHARD_FILES="lib/xitdb/cursor.ex,lib/xitdb/cursor/access_analyzer.ex" ;;
     search)       SHARD_FILES="lib/xitdb/ash/search.ex" ;;
     indexer)      SHARD_FILES="lib/xitdb/ash/indexer.ex" ;;
