@@ -13,7 +13,7 @@ set -euo pipefail
 if [ -z "${SHARD_FILES:-}" ]; then
   case "${SHARD_NAME}" in
     mutator)      SHARD_FILES="lib/xitdb/ash/mutator.ex" ;;
-    query)        SHARD_FILES="lib/xitdb/ash/query.ex,lib/xitdb/ash/query/planner.ex,lib/xitdb/ash/query/aggregates.ex,lib/xitdb/ash/query/relations.ex" ;;
+    query)        SHARD_FILES="lib/xitdb/ash/query.ex,lib/xitdb/ash/query/planner.ex,lib/xitdb/ash/query/aggregates.ex,lib/xitdb/ash/query/relations.ex,lib/xitdb/ash/query/expressions.ex" ;;
     cursor)       SHARD_FILES="lib/xitdb/cursor.ex,lib/xitdb/cursor/access_analyzer.ex" ;;
     search)       SHARD_FILES="lib/xitdb/ash/search.ex" ;;
     indexer)      SHARD_FILES="lib/xitdb/ash/indexer.ex" ;;

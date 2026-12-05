@@ -82,6 +82,9 @@ defmodule Xitdb.Cursor.EnumerableBoundaryTest do
         {oob_hi, root} = pop_in(root, ["items", 99])
         assert oob_hi == nil
 
+        {oob_lo, root} = pop_in(root, ["items", -99])
+        assert oob_lo == nil
+
         assert_raise ArgumentError, ~r/cannot pop middle index/, fn ->
           pop_in(root, ["items", 1])
         end
@@ -90,5 +93,8 @@ defmodule Xitdb.Cursor.EnumerableBoundaryTest do
       end)
 
     assert Enum.to_list(Xitdb.db(db)["single"]) == []
+    assert {:ok, 4, slice_fun} = Enumerable.slice(Xitdb.db(db)["items"])
+    assert slice_fun.(0, 0, 1) == []
+    assert slice_fun.(0, 2, 2) == [10, 30]
   end
 end

@@ -21,6 +21,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     alias Xitdb.Ash.Indexer
     alias Xitdb.Ash.Info
     alias Xitdb.Ash.Query.Aggregates
+    alias Xitdb.Ash.Query.Expressions
     alias Xitdb.Ash.Query.Planner
     alias Xitdb.Ash.Query.Planner.Plan
     alias Xitdb.Ash.Query.Relations
@@ -805,70 +806,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
-    defp find_in_current_scope_expr?(%Ash.Query.Exists{} = ex, pred), do: pred.(ex)
-    defp find_in_current_scope_expr?(%Parent{} = p, pred), do: pred.(p)
+    defp find_in_current_scope_expr?(expr, pred),
+      do: Expressions.find_in_current_scope?(expr, pred)
 
-    defp find_in_current_scope_expr?(%_{} = s, pred) do
-      pred.(s) or
-        s
-        |> Map.from_struct()
-        |> Map.values()
-        |> Enum.any?(&find_in_current_scope_expr?(&1, pred))
-    end
-
-    defp find_in_current_scope_expr?(list, pred) when is_list(list) do
-      Enum.any?(list, &find_in_current_scope_expr?(&1, pred))
-    end
-
-    defp find_in_current_scope_expr?(tuple, pred) when is_tuple(tuple) do
-      tuple
-      |> Tuple.to_list()
-      |> Enum.any?(&find_in_current_scope_expr?(&1, pred))
-    end
-
-    defp find_in_current_scope_expr?(map, pred) when is_map(map) do
-      Enum.any?(map, fn {k, v} ->
-        find_in_current_scope_expr?(k, pred) or find_in_current_scope_expr?(v, pred)
-      end)
-    end
-
-    defp find_in_current_scope_expr?(other, pred), do: pred.(other)
-
-    defp map_current_scope_expr(%Ash.Query.Exists{} = ex, mapper), do: mapper.(ex)
-    defp map_current_scope_expr(%Parent{} = p, mapper), do: mapper.(p)
-
-    defp map_current_scope_expr(%_{} = s, mapper) do
-      updated =
-        s
-        |> Map.from_struct()
-        |> Map.new(fn {k, v} -> {k, map_current_scope_expr(v, mapper)} end)
-
-      mapper.(Map.merge(s, updated))
-    end
-
-    defp map_current_scope_expr(list, mapper) when is_list(list) do
-      list
-      |> Enum.map(&map_current_scope_expr(&1, mapper))
-      |> mapper.()
-    end
-
-    defp map_current_scope_expr(tuple, mapper) when is_tuple(tuple) do
-      tuple
-      |> Tuple.to_list()
-      |> Enum.map(&map_current_scope_expr(&1, mapper))
-      |> List.to_tuple()
-      |> mapper.()
-    end
-
-    defp map_current_scope_expr(map, mapper) when is_map(map) do
-      map
-      |> Map.new(fn {k, v} ->
-        {map_current_scope_expr(k, mapper), map_current_scope_expr(v, mapper)}
-      end)
-      |> mapper.()
-    end
-
-    defp map_current_scope_expr(other, mapper), do: mapper.(other)
+    defp map_current_scope_expr(expr, mapper), do: Expressions.map_current_scope(expr, mapper)
 
     # ==========================================================================
     # Stage 4: Derived Enrichment (Aggregates + Calculations) & Residual Filter
@@ -1037,15 +978,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
-    defp filter_uses_parent?(nil), do: false
-    defp filter_uses_parent?(%Ash.Filter{expression: expr}), do: filter_uses_parent?(expr)
-
-    defp filter_uses_parent?(expr) do
-      find_in_current_scope_expr?(expr, fn
-        %Parent{} -> true
-        _ -> false
-      end)
-    end
+    defp filter_uses_parent?(expr), do: Expressions.filter_uses_parent?(expr)
 
     defp compute_batched_related_aggregate(
            db_or_cursor,
@@ -1277,24 +1210,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
-    defp substitute_parent_in_filter(nil, _parent_record, _parent_resource, _domain), do: nil
-
-    defp substitute_parent_in_filter(filter, parent_record, parent_resource, domain) do
-      map_current_scope_expr(filter, fn
-        %Parent{expr: p_expr} ->
-          case Ash.Expr.eval(p_expr,
-                 record: parent_record,
-                 resource: parent_resource,
-                 domain: domain
-               ) do
-            {:ok, value} -> value
-            _ -> nil
-          end
-
-        other ->
-          other
-      end)
-    end
+    defp substitute_parent_in_filter(filter, parent_record, parent_resource, domain),
+      do: Expressions.substitute_parent(filter, parent_record, parent_resource, domain)
 
     # Walks relationship steps in batch across all root parent records indexed by integer `0..n-1`.
     defp walk_batched_relationship_path(
@@ -2723,27 +2640,12 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     defp get_agg_filter(agg), do: Aggregates.get_filter(agg)
     defp get_agg_sort(agg), do: Aggregates.get_sort(agg)
 
-    defp put_actor_in_context(context, nil), do: context || %{}
+    defp put_actor_in_context(context, actor),
+      do: Expressions.put_actor_in_context(context, actor)
 
-    defp put_actor_in_context(context, actor) do
-      ctx = context || %{}
-      private = ctx |> Map.get(:private, %{}) |> Map.put(:actor, actor)
-      ctx |> Map.put(:actor, actor) |> Map.put(:private, private)
-    end
-
-    defp get_in_query_context(%__MODULE__{context: %{private: %{actor: actor}}}, :actor),
-      do: actor
-
-    defp get_in_query_context(%__MODULE__{context: %{actor: actor}}, :actor), do: actor
-    defp get_in_query_context(_, _), do: nil
-
-    defp get_in_agg_context(%Aggregate{context: %{actor: actor}}, :actor), do: actor
-    defp get_in_agg_context(%Aggregate{context: %{tenant: tenant}}, :tenant), do: tenant
-    defp get_in_agg_context(_, _), do: nil
-
-    defp get_in_calc_context(%Calculation{context: %{actor: actor}}, :actor), do: actor
-    defp get_in_calc_context(%Calculation{context: %{tenant: tenant}}, :tenant), do: tenant
-    defp get_in_calc_context(_, _), do: nil
+    defp get_in_query_context(query, key), do: Expressions.get_in_query_context(query, key)
+    defp get_in_agg_context(agg, key), do: Expressions.get_in_agg_context(agg, key)
+    defp get_in_calc_context(calc, key), do: Expressions.get_in_calc_context(calc, key)
 
     defp find_leading_index(resource, field) do
       Info.indexes_for_field(resource, field) |> List.first()
