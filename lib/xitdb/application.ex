@@ -5,6 +5,8 @@ defmodule Xitdb.Application do
 
   @impl Application
   def start(_type, _args) do
+    Xitdb.Cursor.AccessAnalyzer.register_beam_tracer()
+
     children = [
       Xitdb.CacheHeir,
       Xitdb.CacheOwner
