@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.5.2] - 2026-12-05
+
+### Changed
+- **Odin Submodule (`native/xitdb-odin` -> `v2.2.3` / `8c09da6`):**
+  - Synced upstream `xitdb-zig` (`88c63db`) storage, cursor I/O, B-tree/Sorted Map, and HAMT fixes (sparse gap zero-fill in `Core_Buffered_File`, direct inline `Short_Bytes` reads in `Cursor_Reader`, overflow/root-trailer validation, `Sorted_Map` branch split separator hygiene, empty `.Branch` rejection in compaction, and `u16` HAMT `key_offset`).
+- **Zero-Overhead Engine Architecture & Mutation Testability (`native/xitdb_nif.odin`, `Xitdb.Cursor`, `Xitdb.Ash.Mutator`, `Xitdb.Ash.Query`):**
+  - Pushed scalar-only entry detection into the Odin NIF (`{:plain_entries, entries}` fast-path), avoiding a redundant Elixir scan during `Xitdb.Cursor` enumeration.
+  - Made `Xitdb.Ash.Mutator` bulk prefetching authoritative, eliminating per-row NIF fallback reads inside bulk create/upsert loops.
+  - Extracted pure internal engine submodules (`Xitdb.Cursor.AccessAnalyzer`, `Xitdb.Ash.Query.Planner`, `Xitdb.Ash.Query.Aggregates`, `Xitdb.Ash.Query.Relations`, `Xitdb.Ash.Query.Expressions`, `Xitdb.Ash.Query.PostProcess`), deduplicated `Enumerable.Xitdb.Cursor` helpers, and added comprehensive unit & contract test suites.
+
 ## [2.5.1] - 2026-11-26
 
 ### Fixed
