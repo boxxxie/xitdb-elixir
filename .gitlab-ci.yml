@@ -101,6 +101,7 @@ muex:shard:
       - SHARD_NAME:
           - "mutator"
           - "query"
+          - "query_helpers"
           - "cursor"
           - "search"
           - "indexer"
