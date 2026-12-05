@@ -17,12 +17,13 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     alias Ash.Query.Not
     alias Ash.Query.Parent
     alias Ash.Query.Ref
-    alias Ash.Resource.Attribute
     alias Xitdb.Ash.Codec
     alias Xitdb.Ash.Indexer
     alias Xitdb.Ash.Info
+    alias Xitdb.Ash.Query.Aggregates
     alias Xitdb.Ash.Query.Planner
     alias Xitdb.Ash.Query.Planner.Plan
+    alias Xitdb.Ash.Query.Relations
     alias Xitdb.Ash.Store
 
     defstruct [
@@ -1716,23 +1717,9 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
-    defp ci_string_attr?(%Attribute{type: type, constraints: constraints}) do
-      elem(Codec.unwrap_type(type, constraints), 0) == :ci_string
-    end
-
-    defp ci_string_attr?(_), do: false
-
-    defp join_attr_for_pair(%Attribute{} = a1, %Attribute{} = a2) do
-      if ci_string_attr?(a1), do: a1, else: a2
-    end
-
-    defp join_attr_for_pair(a1, a2), do: a2 || a1
-
-    defp join_key_value(_attr, nil), do: nil
-    defp join_key_value(%Attribute{} = attr, val), do: Codec.encode_scalar_key(attr, val)
-    defp join_key_value(nil, %Decimal{} = dec), do: Codec.encode_decimal_key(dec)
-    defp join_key_value(nil, %Ash.CiString{string: s}), do: String.downcase(s)
-    defp join_key_value(nil, val), do: val
+    defp ci_string_attr?(attr), do: Relations.ci_string_attr?(attr)
+    defp join_attr_for_pair(a1, a2), do: Relations.join_attr_for_pair(a1, a2)
+    defp join_key_value(attr, val), do: Relations.join_key_value(attr, val)
 
     defp apply_step_join_filter(frontier, _dest_res, _root_by_idx, nil, _domain, _tenant, _actor),
       do: {:ok, frontier}
@@ -1891,133 +1878,12 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
-    defp default_aggregate_value(%Aggregate{kind: :count}), do: 0
-    defp default_aggregate_value(%Aggregate{kind: :exists}), do: false
+    defp default_aggregate_value(agg), do: Aggregates.default_value(agg)
 
-    defp default_aggregate_value(%Aggregate{kind: :list, default_value: default_value}) do
-      if is_list(default_value), do: default_value, else: []
-    end
+    defp compute_aggregate_value(records, agg, target_resource),
+      do: Aggregates.compute(records, agg, target_resource)
 
-    defp default_aggregate_value(%Aggregate{} = agg), do: Map.get(agg, :default_value)
-
-    defp compute_aggregate_value(records, %Aggregate{} = agg, target_resource) do
-      pk_fields = Ash.Resource.Info.primary_key(target_resource)
-      field = agg.field || List.first(pk_fields)
-      field_attr = Ash.Resource.Info.attribute(target_resource, field)
-      kind = agg.kind
-      uniq? = Map.get(agg, :uniq?, false)
-      include_nil? = Map.get(agg, :include_nil?, false)
-      default_value = Map.get(agg, :default_value)
-
-      case kind do
-        :count ->
-          if is_nil(agg.field) and not uniq? do
-            length(records)
-          else
-            values =
-              records
-              |> Enum.map(&field_value(&1, field))
-              |> Enum.reject(&is_nil/1)
-
-            if uniq?,
-              do: values |> Enum.uniq_by(&agg_uniq_key(&1, field_attr)) |> length(),
-              else: length(values)
-          end
-
-        :exists ->
-          records != []
-
-        :first ->
-          values =
-            records
-            |> Enum.map(&field_value(&1, field))
-            |> then(fn vals -> if include_nil?, do: vals, else: Enum.reject(vals, &is_nil/1) end)
-
-          case values do
-            [first | _] -> first
-            [] -> default_value
-          end
-
-        :list ->
-          values =
-            records
-            |> Enum.map(&field_value(&1, field))
-            |> then(fn vals -> if include_nil?, do: vals, else: Enum.reject(vals, &is_nil/1) end)
-            |> then(fn vals ->
-              if uniq?, do: Enum.uniq_by(vals, &agg_uniq_key(&1, field_attr)), else: vals
-            end)
-
-          if values == [] and is_list(default_value), do: default_value, else: values
-
-        :sum ->
-          values = extract_non_nil_agg_values(records, field, field_attr, uniq?)
-
-          case values do
-            [] ->
-              default_value
-
-            [%Decimal{} = first | rest] ->
-              Enum.reduce(rest, first, &Decimal.add(&2, &1))
-
-            [first | rest] ->
-              Enum.reduce(rest, first, &(&2 + &1))
-          end
-
-        :min ->
-          case extract_non_nil_agg_values(records, field, field_attr, uniq?) do
-            [] -> default_value
-            [first | rest] -> Enum.reduce(rest, first, &min_agg_value/2)
-          end
-
-        :max ->
-          case extract_non_nil_agg_values(records, field, field_attr, uniq?) do
-            [] -> default_value
-            [first | rest] -> Enum.reduce(rest, first, &max_agg_value/2)
-          end
-
-        :avg ->
-          values = extract_non_nil_agg_values(records, field, field_attr, uniq?)
-
-          case values do
-            [] ->
-              default_value
-
-            [%Decimal{} = first | rest] ->
-              total = Enum.reduce(rest, first, &Decimal.add(&2, &1))
-              Decimal.div(total, Decimal.new(length(values)))
-
-            [first | rest] ->
-              total = Enum.reduce(rest, first, &(&2 + &1))
-              total / length(values)
-          end
-      end
-    end
-
-    defp extract_non_nil_agg_values(records, field, field_attr, uniq?) do
-      records
-      |> Enum.map(&field_value(&1, field))
-      |> Enum.reject(&is_nil/1)
-      |> then(fn vals ->
-        if uniq?, do: Enum.uniq_by(vals, &agg_uniq_key(&1, field_attr)), else: vals
-      end)
-    end
-
-    defp agg_uniq_key(nil, _attr), do: nil
-    defp agg_uniq_key(val, %Attribute{} = attr), do: Codec.encode_scalar_key(attr, val)
-    defp agg_uniq_key(%Decimal{} = dec, nil), do: {:decimal, Codec.encode_decimal_key(dec)}
-    defp agg_uniq_key(%Ash.CiString{string: s}, nil), do: {:ci_string, String.downcase(s)}
-    defp agg_uniq_key(val, nil), do: val
-
-    defp put_aggregate_result(record, %Aggregate{load: load_key, name: name}, value) do
-      aggs = record |> Map.get(:aggregates, %{}) |> Map.put(name, value)
-      record = Map.put(record, :aggregates, aggs)
-
-      if not is_nil(load_key) and is_atom(load_key) do
-        Map.put(record, load_key, value)
-      else
-        record
-      end
-    end
+    defp put_aggregate_result(record, agg, value), do: Aggregates.put_result(record, agg, value)
 
     # -- Calculations Execution (Expressions + Hydrated Fallback + Module `calculate/3`) --
 
@@ -2851,40 +2717,11 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       Sort.runtime_sort(records, sort, Keyword.put_new(opts, :rekey?, false))
     end
 
-    defp index_records_by_pk(records, resource) do
-      pk_fields = Ash.Resource.Info.primary_key(resource)
-      Map.new(records, fn rec -> {Map.take(rec, pk_fields), rec} end)
-    end
+    defp index_records_by_pk(records, resource),
+      do: Relations.index_records_by_pk(records, resource)
 
-    defp get_agg_filter(%Aggregate{query: %{filter: filter}}), do: filter
-    defp get_agg_filter(_), do: nil
-
-    defp get_agg_sort(%Aggregate{query: %{sort: sort}}), do: sort
-    defp get_agg_sort(_), do: nil
-
-    defp min_agg_value(val, acc), do: if(compare_agg_values(val, acc) == :lt, do: val, else: acc)
-    defp max_agg_value(val, acc), do: if(compare_agg_values(val, acc) == :gt, do: val, else: acc)
-
-    defp compare_agg_values(%Decimal{} = a, %Decimal{} = b), do: Decimal.compare(a, b)
-    defp compare_agg_values(%Date{} = a, %Date{} = b), do: Date.compare(a, b)
-    defp compare_agg_values(%Time{} = a, %Time{} = b), do: Time.compare(a, b)
-
-    defp compare_agg_values(%NaiveDateTime{} = a, %NaiveDateTime{} = b),
-      do: NaiveDateTime.compare(a, b)
-
-    defp compare_agg_values(%DateTime{} = a, %DateTime{} = b), do: DateTime.compare(a, b)
-
-    defp compare_agg_values(%Ash.CiString{} = a, %Ash.CiString{} = b) do
-      Ash.CiString.compare(a, b)
-    end
-
-    defp compare_agg_values(a, b) do
-      cond do
-        a < b -> :lt
-        a > b -> :gt
-        true -> :eq
-      end
-    end
+    defp get_agg_filter(agg), do: Aggregates.get_filter(agg)
+    defp get_agg_sort(agg), do: Aggregates.get_sort(agg)
 
     defp put_actor_in_context(context, nil), do: context || %{}
 
@@ -2907,22 +2744,6 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     defp get_in_calc_context(%Calculation{context: %{actor: actor}}, :actor), do: actor
     defp get_in_calc_context(%Calculation{context: %{tenant: tenant}}, :tenant), do: tenant
     defp get_in_calc_context(_, _), do: nil
-
-    defp field_value(record, field) do
-      cond do
-        Map.has_key?(record, field) and not match?(%Ash.NotLoaded{}, Map.get(record, field)) ->
-          Map.get(record, field)
-
-        Map.has_key?(Map.get(record, :calculations, %{}), field) ->
-          record.calculations[field]
-
-        Map.has_key?(Map.get(record, :aggregates, %{}), field) ->
-          record.aggregates[field]
-
-        true ->
-          nil
-      end
-    end
 
     defp find_leading_index(resource, field) do
       Info.indexes_for_field(resource, field) |> List.first()
