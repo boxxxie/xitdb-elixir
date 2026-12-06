@@ -73,6 +73,31 @@ defmodule Xitdb.Cursor.AccessAnalyzerTest do
       assert :ok == BeamTracer.trace(:other_event, env)
       assert :ok == AccessAnalyzer.register_beam_tracer()
     end
+
+    test "on_load succeeds when :elixir_config ETS table is not yet started (embedded release boot)" do
+      xitdb_ebin = Application.app_dir(:xitdb, "ebin")
+      elixir_ebin = Application.app_dir(:elixir, "ebin")
+
+      {output, status} =
+        System.cmd(
+          "erl",
+          [
+            "-noshell",
+            "-pa",
+            xitdb_ebin,
+            "-pa",
+            elixir_ebin,
+            "-eval",
+            "case code:ensure_loaded('Elixir.Xitdb.Cursor.AccessAnalyzer') of " <>
+              "{module, 'Elixir.Xitdb.Cursor.AccessAnalyzer'} -> io:format(\"ok~n\"), halt(0); " <>
+              "Other -> io:format(\"~p~n\", [Other]), halt(1) end."
+          ],
+          stderr_to_stdout: true
+        )
+
+      assert status == 0, "expected @on_load to succeed without :elixir started, got: #{output}"
+      assert String.trim(output) == "ok"
+    end
   end
 
   describe "classify/1 for Kernel dynamic Access closures" do
