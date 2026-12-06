@@ -1,7 +1,7 @@
 defmodule Xitdb.MixProject do
   use Mix.Project
 
-  @version "2.5.2"
+  @version "2.5.3"
   @source_url "https://github.com/boxxxie/xitdb-elixir"
 
   def project do
