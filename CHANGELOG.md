@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.5.3] - 2026-12-06
+
+### Fixed
+- **Embedded / OTP Release Startup (`Xitdb.Cursor.BeamTracer`):**
+  - Guarded `Xitdb.Cursor.BeamTracer.register/0` when `:elixir_config` is not started (e.g., in embedded OTP releases where `:elixir` compiler config is unavailable), preventing startup crashes during `Xitdb.Application.start/2`.
+
 ## [2.5.2] - 2026-12-05
 
 ### Changed
