@@ -16,15 +16,19 @@ defmodule Xitdb.Cursor.AccessAnalyzer do
     def trace(_event, _env), do: :ok
 
     def register do
-      :global.trans({__MODULE__, :register_tracer}, fn ->
-        tracers = Code.get_compiler_option(:tracers)
+      if :ets.whereis(:elixir_config) != :undefined do
+        :global.trans({__MODULE__, :register_tracer}, fn ->
+          tracers = Code.get_compiler_option(:tracers)
 
-        if __MODULE__ not in tracers do
-          Code.put_compiler_option(:tracers, [__MODULE__ | tracers])
-        end
+          if __MODULE__ not in tracers do
+            Code.put_compiler_option(:tracers, [__MODULE__ | tracers])
+          end
 
+          :ok
+        end)
+      else
         :ok
-      end)
+      end
     end
   end
 
