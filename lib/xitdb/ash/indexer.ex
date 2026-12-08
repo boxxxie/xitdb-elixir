@@ -548,6 +548,477 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     end
 
     @doc """
+    Returns `{:ok, count}` for an exact secondary index lookup without hydrating records,
+    or `:missing_index` when the index slot is absent on a non-empty collection.
+    """
+    @spec count_secondary_eq(term(), module(), map(), [[term()]], term()) ::
+            {:ok, non_neg_integer()} | :missing_index
+    def count_secondary_eq(
+          db_or_cursor,
+          resource,
+          %{fields: fields} = index_spec,
+          val_lists,
+          tenant \\ nil
+        )
+        when is_atom(resource) and is_list(val_lists) do
+      collection = Codec.scoped_collection(resource, tenant)
+      slot = index_slot_name(index_spec)
+
+      case Storage.get_index_slot(db_or_cursor, collection, slot) do
+        nil ->
+          if collection_non_empty?(db_or_cursor, resource, tenant) do
+            :missing_index
+          else
+            {:ok, 0}
+          end
+
+        %Xitdb.Cursor{tag: :none, value: 0} ->
+          {:ok, 0}
+
+        %Xitdb.Cursor{} = btree ->
+          attrs = Enum.map(fields, &Ash.Resource.Info.attribute(resource, &1))
+
+          total =
+            val_lists
+            |> Enum.map(fn vals ->
+              attrs
+              |> Codec.encode_index_key(vals)
+              |> Storage.encode_btree_key()
+            end)
+            |> Enum.uniq()
+            |> Enum.reduce(0, fn hex_key, acc ->
+              case btree[hex_key] do
+                %Xitdb.Cursor{} = set -> acc + Enum.count(set)
+                _ -> acc
+              end
+            end)
+
+          {:ok, total}
+      end
+    end
+
+    @doc """
+    Returns the total number of records in `resource`'s collection without hydrating structs.
+    """
+    @spec count_collection(term(), module(), term()) :: non_neg_integer()
+    def count_collection(db_or_cursor, resource, tenant \\ nil) when is_atom(resource) do
+      collection = Codec.scoped_collection(resource, tenant)
+
+      case resolve_nested_spec(resource) do
+        nil ->
+          Storage.count_top_level(db_or_cursor, collection)
+
+        _nested ->
+          case Storage.get_index_slot(db_or_cursor, collection, @parent_slot) do
+            %Xitdb.Cursor{} = btree -> Enum.count(btree)
+            _ -> 0
+          end
+      end
+    end
+
+    @doc """
+    Returns `true` if the collection for `resource` currently contains at least one record.
+    """
+    @spec collection_non_empty?(term(), module(), term()) :: boolean()
+    def collection_non_empty?(db_or_cursor, resource, tenant \\ nil) when is_atom(resource) do
+      collection = Codec.scoped_collection(resource, tenant)
+
+      case resolve_nested_spec(resource) do
+        nil ->
+          Storage.top_level_non_empty?(db_or_cursor, collection)
+
+        _nested ->
+          count_collection(db_or_cursor, resource, tenant) > 0
+      end
+    end
+
+    @doc """
+    Returns `true` if the secondary index slot for `index_spec` is materialized in `db_or_cursor`.
+    """
+    @spec index_slot_present?(term(), module(), map(), term()) :: boolean()
+    def index_slot_present?(db_or_cursor, resource, index_spec, tenant \\ nil)
+        when is_atom(resource) do
+      collection = Codec.scoped_collection(resource, tenant)
+      slot = index_slot_name(index_spec)
+      match?(%Xitdb.Cursor{}, Storage.get_index_slot(db_or_cursor, collection, slot))
+    end
+
+    @doc """
+    Returns all declared `Xitdb.Ash.Index` specs on `resource` whose B+Tree slot is missing
+    from `db_or_cursor` when the collection is non-empty (returns `[]` for empty collections).
+    """
+    @spec missing_indexes(term(), module(), term()) :: [Xitdb.Ash.Index.t()]
+    def missing_indexes(db_or_cursor, resource, tenant \\ nil) when is_atom(resource) do
+      if collection_non_empty?(db_or_cursor, resource, tenant) do
+        resource
+        |> Info.indexes()
+        |> Enum.reject(&index_slot_present?(db_or_cursor, resource, &1, tenant))
+      else
+        []
+      end
+    end
+
+    @doc """
+    Plans atomic `Xitdb.transact_ops/3` operations to backfill missing (or `:force?` all)
+    secondary B+Tree indexes for `resource` by scanning only primary-key and indexed attributes.
+
+    ## Options
+    - `:tenant` — optional tenant scope (default `nil`)
+    - `:only` — optional list of index slot names (`String.t()`/`atom()`) or field lists (`[atom()]`)
+    - `:force?` — rebuild matching indexes even if their slots already exist (default `false`)
+    """
+    @spec plan_backfill_indexes_ops(term(), module(), keyword()) ::
+            {:ok, [tuple()],
+             %{
+               backfilled_indexes: [String.t()],
+               records_scanned: non_neg_integer(),
+               skipped?: boolean()
+             }}
+            | {:error, term()}
+    def plan_backfill_indexes_ops(db_or_cursor, resource, opts \\ [])
+        when is_atom(resource) and is_list(opts) do
+      tenant = Keyword.get(opts, :tenant)
+      force? = Keyword.get(opts, :force?, false)
+      only = Keyword.get(opts, :only)
+      collection = Codec.scoped_collection(resource, tenant)
+
+      candidate_indexes =
+        if force? do
+          Info.indexes(resource)
+        else
+          missing_indexes(db_or_cursor, resource, tenant)
+        end
+
+      target_indexes = filter_target_indexes(candidate_indexes, only)
+
+      if target_indexes == [] do
+        {:ok, [], %{backfilled_indexes: [], records_scanned: 0, skipped?: true}}
+      else
+        pk_attr = pk_attribute(resource)
+
+        needed_attrs =
+          target_indexes
+          |> Enum.flat_map(& &1.fields)
+          |> then(&[pk_attr.name | &1])
+          |> MapSet.new()
+
+        read_plan = Codec.compile_read_plan(resource, needed_attrs, tenant)
+
+        index_meta =
+          Enum.map(target_indexes, fn %{fields: fields} = idx ->
+            attrs = Enum.map(fields, &Ash.Resource.Info.attribute(resource, &1))
+            {index_slot_name(idx), fields, attrs}
+          end)
+
+        cursors = all_cursors(db_or_cursor, resource, tenant)
+
+        with {:ok, {sec_ops_rev, scanned}} <-
+               Enum.reduce_while(cursors, {:ok, {[], 0}}, fn {_doc_id, cursor},
+                                                             {:ok, {ops_acc, count}} ->
+                 case Codec.from_cursor_fast(read_plan, cursor, tenant) do
+                   {:ok, record} ->
+                     doc_id = Codec.encode_pk_doc_id(pk_attr, Map.fetch!(record, pk_attr.name))
+
+                     next_ops =
+                       Enum.reduce(index_meta, ops_acc, fn {slot, fields, attrs}, acc ->
+                         key = encode_record_index_key(attrs, fields, record)
+                         [{:put_set, slot, key, doc_id} | acc]
+                       end)
+
+                     {:cont, {:ok, {next_ops, count + 1}}}
+
+                   {:error, _} = err ->
+                     {:halt, err}
+                 end
+               end) do
+          slots = Enum.map(index_meta, &elem(&1, 0))
+
+          clear_ops =
+            if force? do
+              col_step = Xitdb.TxCompiler.format_step(:hash_map, collection)
+
+              Enum.flat_map(slots, fn slot ->
+                if Storage.get_index_slot(db_or_cursor, collection, slot) != nil do
+                  [{:rm, ".idx" <> col_step <> Xitdb.TxCompiler.format_step(:hash_map, slot)}]
+                else
+                  []
+                end
+              end)
+            else
+              []
+            end
+
+          # When force? wiped existing slots, compile against nil so :init_col is emitted cleanly.
+          compile_source = if force?, do: nil, else: db_or_cursor
+
+          {compiled_ops, _batch} =
+            Storage.compile_set_ops(compile_source, collection, Enum.reverse(sec_ops_rev), %{})
+
+          {:ok, clear_ops ++ compiled_ops,
+           %{backfilled_indexes: slots, records_scanned: scanned, skipped?: false}}
+        end
+      end
+    end
+
+    @doc """
+    Idempotently backfills any missing (or `:force?` all) secondary B+Tree indexes for
+    `resource` on its configured `Xitdb.Ash.Store` (or an explicit `%Xitdb{}` / store module).
+    """
+    @spec backfill_indexes(module()) :: {:ok, map()} | {:error, term()}
+    def backfill_indexes(resource) when is_atom(resource) do
+      backfill_indexes(Info.store!(resource), resource, [])
+    end
+
+    @spec backfill_indexes(Xitdb.t() | module(), module() | keyword()) ::
+            {:ok, Xitdb.t(), map()} | {:ok, map()} | {:error, term()}
+    def backfill_indexes(resource, opts) when is_atom(resource) and is_list(opts) do
+      backfill_indexes(Info.store!(resource), resource, opts)
+    end
+
+    def backfill_indexes(db_or_store, resource) when is_atom(resource) do
+      backfill_indexes(db_or_store, resource, [])
+    end
+
+    @spec backfill_indexes(Xitdb.t() | module(), module(), keyword()) ::
+            {:ok, Xitdb.t(), map()} | {:ok, map()} | {:error, term()}
+    def backfill_indexes(%Xitdb{} = db, resource, opts)
+        when is_atom(resource) and is_list(opts) do
+      with {:ok, ops, stats} <- plan_backfill_indexes_ops(db, resource, opts) do
+        if ops == [] do
+          {:ok, db, stats}
+        else
+          tx_opts = reindex_tx_opts("backfill_indexes", resource)
+
+          with {:ok, next_db} <- Xitdb.transact_ops(db, ops, tx_opts) do
+            {:ok, next_db, stats}
+          end
+        end
+      end
+    end
+
+    def backfill_indexes(store, resource, opts)
+        when is_atom(store) and is_atom(resource) and is_list(opts) do
+      mutate_opts = Keyword.take(opts, [:timeout, :lease_timeout])
+
+      Store.mutate(
+        store,
+        fn {%Xitdb{} = db, moment} = snapshot ->
+          cursor_root = Xitdb.as_of(db, moment)
+
+          with {:ok, ops, stats} <- plan_backfill_indexes_ops(cursor_root, resource, opts) do
+            if ops == [] do
+              {:ok, snapshot, stats}
+            else
+              tx_opts = reindex_tx_opts("backfill_indexes", resource, base_moment: moment)
+
+              with {:ok, next_db, next_moment} <-
+                     Xitdb.transact_ops_with_moment(db, ops, tx_opts) do
+                {:ok, {next_db, next_moment}, stats}
+              end
+            end
+          end
+        end,
+        mutate_opts
+      )
+    end
+
+    defp filter_target_indexes(indexes, nil), do: indexes
+
+    defp filter_target_indexes(indexes, only) when is_list(only) do
+      Enum.filter(indexes, fn %{fields: fields} = idx ->
+        slot = index_slot_name(idx)
+
+        Enum.any?(only, fn
+          target when is_list(target) -> target == fields
+          target when is_atom(target) -> Atom.to_string(target) == slot or [target] == fields
+          target when is_binary(target) -> target == slot
+          _ -> false
+        end)
+      end)
+    end
+
+    @doc """
+    Lazily streams buckets of `doc_id` lists from a `:sorted_map` secondary index in exact
+    Ash sort order (`:asc_nils_first`, `:asc_nils_last`, `:desc_nils_first`, `:desc_nils_last`),
+    optionally scoped to a composite `prefix_vals` and/or `range_spec` on the sort attribute.
+
+    Returns `{:ok, stream}` or `:missing_index` if the index slot is absent on a non-empty
+    collection.
+    """
+    @spec stream_secondary_ordered(term(), module(), map(), term()) ::
+            {:ok, Enumerable.t()} | :missing_index
+    def stream_secondary_ordered(
+          db_or_cursor,
+          resource,
+          %{index_spec: %{fields: fields} = index_spec, direction: direction} = ordered_spec,
+          tenant \\ nil
+        )
+        when is_atom(resource) do
+      collection = Codec.scoped_collection(resource, tenant)
+      slot = index_slot_name(index_spec)
+
+      case Storage.get_index_slot(db_or_cursor, collection, slot) do
+        nil ->
+          if collection_non_empty?(db_or_cursor, resource, tenant) do
+            :missing_index
+          else
+            {:ok, []}
+          end
+
+        %Xitdb.Cursor{tag: :none, value: 0} ->
+          {:ok, []}
+
+        %Xitdb.Cursor{tag: :sorted_map} = btree ->
+          attrs = Enum.map(fields, &Ash.Resource.Info.attribute(resource, &1))
+          prefix_vals = Map.get(ordered_spec, :prefix_vals, [])
+          sort_attr = Enum.at(attrs, length(prefix_vals))
+          range_spec = Map.get(ordered_spec, :range_spec) || %{}
+
+          prefix_bin =
+            if prefix_vals == [] do
+              <<>>
+            else
+              Codec.encode_index_prefix(attrs, prefix_vals)
+            end
+
+          min_spec = Map.get(range_spec, :min, :unbounded)
+          max_spec = Map.get(range_spec, :max, :unbounded)
+          has_range_bound? = min_spec != :unbounded or max_spec != :unbounded
+          include_nulls? = not has_range_bound?
+
+          non_null_stream =
+            case direction do
+              d when d in [:asc_nils_first, :asc_nils_last] ->
+                stream_ordered_non_null_asc(
+                  btree,
+                  attrs,
+                  prefix_vals,
+                  prefix_bin,
+                  sort_attr,
+                  min_spec,
+                  max_spec
+                )
+
+              d when d in [:desc_nils_first, :desc_nils_last] ->
+                stream_ordered_non_null_desc(
+                  btree,
+                  attrs,
+                  prefix_vals,
+                  prefix_bin,
+                  sort_attr,
+                  min_spec,
+                  max_spec
+                )
+            end
+
+          combined_stream =
+            if include_nulls? do
+              null_prefix = <<prefix_bin::binary, 0x00>>
+
+              null_stream =
+                btree
+                |> Storage.stream_btree_from_key(Storage.encode_btree_key(null_prefix))
+                |> Stream.take_while(fn {key, _ids} -> binary_starts_with?(key, null_prefix) end)
+
+              case direction do
+                d when d in [:asc_nils_first, :desc_nils_first] ->
+                  Stream.concat(null_stream, non_null_stream)
+
+                d when d in [:asc_nils_last, :desc_nils_last] ->
+                  Stream.concat(non_null_stream, null_stream)
+              end
+            else
+              non_null_stream
+            end
+
+          buckets_stream =
+            combined_stream
+            |> Stream.map(fn {_key, ids} -> Enum.to_list(ids) end)
+            |> Stream.reject(&(&1 == []))
+
+          {:ok, buckets_stream}
+
+        %Xitdb.Cursor{tag: other} ->
+          raise Xitdb.Error, reason: {:unsupported_index_tag, other}
+      end
+    end
+
+    defp stream_ordered_non_null_asc(
+           btree,
+           attrs,
+           prefix_vals,
+           prefix_bin,
+           sort_attr,
+           min_spec,
+           max_spec
+         ) do
+      non_null_prefix = <<prefix_bin::binary, 0x01>>
+
+      {start_key, min_pred} =
+        build_lower_bound(attrs, prefix_vals, prefix_bin, sort_attr, min_spec, true)
+
+      max_pred = build_upper_bound(attrs, prefix_vals, prefix_bin, sort_attr, max_spec)
+
+      btree
+      |> Storage.stream_btree_from_key(Storage.encode_btree_key(start_key))
+      |> Stream.take_while(fn {key, _ids} ->
+        binary_starts_with?(key, non_null_prefix) and max_pred.(key)
+      end)
+      |> Stream.filter(fn {key, _ids} -> min_pred.(key) end)
+    end
+
+    defp stream_ordered_non_null_desc(
+           btree,
+           attrs,
+           prefix_vals,
+           prefix_bin,
+           sort_attr,
+           min_spec,
+           max_spec
+         ) do
+      non_null_prefix = <<prefix_bin::binary, 0x01>>
+
+      {_start_key, min_pred} =
+        build_lower_bound(attrs, prefix_vals, prefix_bin, sort_attr, min_spec, true)
+
+      {upper_raw, upper_inc?} =
+        build_reverse_upper_start(attrs, prefix_vals, non_null_prefix, max_spec)
+
+      upper_hex =
+        case upper_raw do
+          nil -> nil
+          bin -> Storage.encode_btree_key(bin)
+        end
+
+      btree
+      |> Storage.stream_btree_reverse(upper_hex, upper_inc?)
+      |> Stream.take_while(fn {key, _ids} ->
+        binary_starts_with?(key, non_null_prefix) and min_pred.(key)
+      end)
+    end
+
+    defp build_reverse_upper_start(_attrs, _prefix_vals, non_null_prefix, :unbounded) do
+      {Xitdb.Key.prefix_successor(non_null_prefix), false}
+    end
+
+    defp build_reverse_upper_start(attrs, prefix_vals, _non_null_prefix, {:inclusive, max_val}) do
+      specified_vals = prefix_vals ++ [max_val]
+      bound_key = Codec.encode_index_prefix(attrs, specified_vals)
+
+      if length(specified_vals) < length(attrs) do
+        {Xitdb.Key.prefix_successor(bound_key), false}
+      else
+        {bound_key, true}
+      end
+    end
+
+    defp build_reverse_upper_start(attrs, prefix_vals, _non_null_prefix, {:exclusive, max_val}) do
+      specified_vals = prefix_vals ++ [max_val]
+      bound_key = Codec.encode_index_prefix(attrs, specified_vals)
+      {bound_key, false}
+    end
+
+    @doc """
     Scans a `:sorted_map` secondary index over `[min, max]` bounds (optionally scoped to a
     composite `prefix` tuple) and returns the union `MapSet` of `doc_id` strings.
     """
@@ -1508,6 +1979,36 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
+    @spec count_top_level(term(), String.t()) :: non_neg_integer()
+    def count_top_level(db_or_cursor, collection) do
+      with %Xitdb.Cursor{} = root <- root_cursor(db_or_cursor),
+           %Xitdb.Cursor{} = col <- root[collection] do
+        Enum.count(col)
+      else
+        _ -> 0
+      end
+    end
+
+    @spec top_level_non_empty?(term(), String.t()) :: boolean()
+    def top_level_non_empty?(db_or_cursor, collection) do
+      with %Xitdb.Cursor{} = root <- root_cursor(db_or_cursor),
+           %Xitdb.Cursor{} = col <- root[collection] do
+        if col.tx_mode do
+          Enum.any?(col, fn _ -> true end)
+        else
+          resolved = Xitdb.Cursor.ensure_resolved(col)
+
+          case Xitdb.NIF.nif_slot_entries(resolved.db_ref, resolved.tag_id, resolved.value, 0, 1) do
+            {:ok, {kind, [_ | _]}} when kind in [:entries, :plain_entries] -> true
+            {:ok, {kind, []}} when kind in [:entries, :plain_entries] -> false
+            {:error, reason} -> raise Xitdb.Error, reason: reason
+          end
+        end
+      else
+        _ -> false
+      end
+    end
+
     @spec list_nested_cursors_for_parent(
             term(),
             String.t(),
@@ -2023,7 +2524,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end)
     end
 
-    defp compile_set_ops(db_or_cursor, collection, ops, batch_state) do
+    @doc false
+    def compile_set_ops(db_or_cursor, collection, ops, batch_state) do
       col_step = TxCompiler.format_step(:hash_map, collection)
 
       Enum.flat_map_reduce(ops, batch_state, fn
@@ -2277,7 +2779,8 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end)
     end
 
-    defp stream_btree_from_key(btree, start_hex) do
+    @doc false
+    def stream_btree_from_key(btree, start_hex) do
       Stream.unfold({start_hex, 16}, fn
         {nil, _limit} ->
           nil
@@ -2303,22 +2806,64 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           end
       end)
       |> Stream.flat_map(& &1)
-      |> Stream.map(fn
-        {hex_key, set_tag_id, set_val} when is_integer(set_tag_id) and is_integer(set_val) ->
-          {decode_btree_key(hex_key),
-           Xitdb.Cursor.from_compact_slot(btree.db_ref, set_tag_id, set_val, btree.moment)}
+      |> Stream.map(&decode_btree_entry(&1, btree))
+    end
 
-        {hex_key, {:cursor, _, _} = slot_tuple} ->
-          {decode_btree_key(hex_key),
-           Xitdb.Cursor.from_nif_tuple(btree.db_ref, slot_tuple, btree.moment)}
+    @doc false
+    def stream_btree_reverse(btree, upper_hex_or_nil, inclusive?) do
+      Stream.unfold({upper_hex_or_nil, inclusive?, 16}, fn
+        {:done, _, _} ->
+          nil
 
-        {hex_key, {kind, _} = ids} when kind in [:plain_entries, :entries] ->
-          {decode_btree_key(hex_key),
-           Xitdb.Cursor.unwrap_nif_entries(btree.db_ref, ids, btree.moment)}
+        {cursor_key, cur_inc?, page_limit} ->
+          case Xitdb.NIF.nif_sorted_map_seek_reverse(
+                 btree.db_ref,
+                 btree.tag_id,
+                 btree.value,
+                 cursor_key,
+                 page_limit,
+                 cur_inc?,
+                 false
+               ) do
+            {:ok, [], _prev} ->
+              nil
 
-        {hex_key, _other} ->
-          {decode_btree_key(hex_key), []}
+            {:ok, chunk, prev_cursor} ->
+              next_state =
+                case prev_cursor do
+                  nil -> {:done, false, 64}
+                  prev -> {prev, true, 64}
+                end
+
+              {chunk, next_state}
+
+            {:error, reason} ->
+              raise Xitdb.Error, reason: reason
+          end
       end)
+      |> Stream.flat_map(& &1)
+      |> Stream.map(&decode_btree_entry(&1, btree))
+    end
+
+    defp decode_btree_entry({hex_key, set_tag_id, set_val}, btree)
+         when is_integer(set_tag_id) and is_integer(set_val) do
+      {decode_btree_key(hex_key),
+       Xitdb.Cursor.from_compact_slot(btree.db_ref, set_tag_id, set_val, btree.moment)}
+    end
+
+    defp decode_btree_entry({hex_key, {:cursor, _, _} = slot_tuple}, btree) do
+      {decode_btree_key(hex_key),
+       Xitdb.Cursor.from_nif_tuple(btree.db_ref, slot_tuple, btree.moment)}
+    end
+
+    defp decode_btree_entry({hex_key, {kind, _} = ids}, btree)
+         when kind in [:plain_entries, :entries] do
+      {decode_btree_key(hex_key),
+       Xitdb.Cursor.unwrap_nif_entries(btree.db_ref, ids, btree.moment)}
+    end
+
+    defp decode_btree_entry({hex_key, _other}, _btree) do
+      {decode_btree_key(hex_key), []}
     end
 
     @doc false

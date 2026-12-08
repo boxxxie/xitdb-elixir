@@ -59,6 +59,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     xitdb do
       store Xitdb.TestSupport.MdmStore
       collection :organizations
+      index [:name]
       search_field :name, boost: 3.0
       search_field :mandate, boost: 1.5
     end

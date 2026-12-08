@@ -29,7 +29,14 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         range_map: %{}
       ]
 
-      @type strategy :: :empty | :pk | :identity | :nested_fk | :secondary_index | :full_scan
+      @type strategy ::
+              :empty
+              | :pk
+              | :identity
+              | :nested_fk
+              | :ordered_index
+              | :secondary_index
+              | :full_scan
 
       @type secondary_op ::
               {:eq, map(), [[term()]]}
@@ -41,6 +48,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
               | {:pk, [term()]}
               | {:identity, map(), map(), term()}
               | {:nested_fk, atom(), [term()], [secondary_op()]}
+              | {:ordered_index, map()}
               | {:secondary_index, [secondary_op()]}
 
       @type t :: %__MODULE__{
@@ -65,6 +73,10 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       %Plan{strategy: :empty, narrowing: :empty, hydration_attrs: :all}
     end
 
+    def plan(%Query{limit: 0}, _resource) do
+      %Plan{strategy: :empty, narrowing: :empty, hydration_attrs: :all}
+    end
+
     def plan(%Query{filter: filter, tenant: tenant} = query, resource) when is_atom(resource) do
       tenant_attr = Ash.Resource.Info.multitenancy_attribute(resource)
       hydration_attrs = needed_attributes_for_hydration(query, resource, tenant_attr)
@@ -75,7 +87,17 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           %Plan{strategy: :empty, narrowing: :empty, hydration_attrs: hydration_attrs}
 
         conjuncts == [] ->
-          %Plan{strategy: :full_scan, narrowing: :full_scan, hydration_attrs: hydration_attrs}
+          case plan_ordered_index(query, resource, %{}, %{}) do
+            {:ok, ordered_spec} ->
+              %Plan{
+                strategy: :ordered_index,
+                narrowing: {:ordered_index, ordered_spec},
+                hydration_attrs: hydration_attrs
+              }
+
+            :no_match ->
+              %Plan{strategy: :full_scan, narrowing: :full_scan, hydration_attrs: hydration_attrs}
+          end
 
         true ->
           case collect_predicates(conjuncts, resource) do
@@ -84,7 +106,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
             {eq_map, range_map} ->
               {strategy, narrowing} =
-                select_narrowing(resource, eq_map, range_map, tenant)
+                select_narrowing(query, resource, eq_map, range_map, tenant)
 
               %Plan{
                 strategy: strategy,
@@ -97,7 +119,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
-    defp select_narrowing(resource, eq_map, range_map, tenant) do
+    defp select_narrowing(query, resource, eq_map, range_map, tenant) do
       [pk_name | _] = Ash.Resource.Info.primary_key(resource)
       nested_fk = nested_foreign_key(resource)
 
@@ -119,12 +141,249 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
           {:nested_fk, {:nested_fk, nested_fk, parent_vals, sec_ops}}
 
-        # 4. Secondary B+Tree equality, `in`, or composite prefix + range intersection
+        # 4. Ordered secondary B+Tree top-K pushdown or secondary index intersection
         true ->
-          case plan_secondary_ops(resource, eq_map, range_map, nil) do
-            [] -> {:full_scan, :full_scan}
-            ops -> {:secondary_index, {:secondary_index, ops}}
+          sec_ops = plan_secondary_ops(resource, eq_map, range_map, nil)
+
+          case plan_ordered_index(query, resource, eq_map, range_map) do
+            {:ok, ordered_spec}
+            when ordered_spec.prefix_vals != [] or ordered_spec.range_spec != nil or sec_ops == [] ->
+              {:ordered_index, {:ordered_index, ordered_spec}}
+
+            _ ->
+              case sec_ops do
+                [] -> {:full_scan, :full_scan}
+                ops -> {:secondary_index, {:secondary_index, ops}}
+              end
           end
+      end
+    end
+
+    @order_preserving_kinds [
+      :integer,
+      :unsigned_integer,
+      :boolean,
+      :float,
+      :decimal,
+      :utc_datetime,
+      :utc_datetime_usec,
+      :datetime,
+      :naive_datetime,
+      :date,
+      :time,
+      :time_usec,
+      :ci_string,
+      :string,
+      :binary,
+      :uuid,
+      :atom
+    ]
+
+    @doc false
+    @spec plan_ordered_index(Query.t(), module(), map(), map()) :: {:ok, map()} | :no_match
+    def plan_ordered_index(
+          %Query{limit: limit, distinct: distinct, sort: sort},
+          resource,
+          eq_map,
+          range_map
+        )
+        when is_integer(limit) and limit > 0 and distinct in [nil, []] and is_list(sort) and
+               sort != [] do
+      single_sort_term? = length(sort) == 1
+
+      with {:ok, sort_field, direction} <- extract_leading_sort(sort, resource),
+           false <- Map.has_key?(eq_map, sort_field),
+           true <- order_preserving_attribute?(resource, sort_field) do
+        candidates =
+          resource
+          |> Info.indexes()
+          |> Enum.flat_map(fn index_spec ->
+            match_ordered_index_spec(
+              resource,
+              index_spec,
+              sort_field,
+              direction,
+              single_sort_term?,
+              eq_map,
+              range_map
+            )
+          end)
+
+        case candidates do
+          [] ->
+            :no_match
+
+          list ->
+            # Prefer the candidate with the longest equality prefix (most selective),
+            # then fewest total fields (tightest index).
+            best =
+              Enum.max_by(list, fn spec ->
+                {length(spec.prefix_vals), -length(spec.index_spec.fields)}
+              end)
+
+            {:ok, best}
+        end
+      else
+        _ -> :no_match
+      end
+    end
+
+    def plan_ordered_index(_query, _resource, _eq_map, _range_map), do: :no_match
+
+    defp extract_leading_sort([first | _], resource) do
+      {field, raw_dir} =
+        case first do
+          {f, dir} when is_atom(f) -> {f, dir}
+          f when is_atom(f) -> {f, :asc}
+          _ -> {nil, nil}
+        end
+
+      with true <- not is_nil(field),
+           %Attribute{} <- Ash.Resource.Info.attribute(resource, field),
+           {:ok, norm_dir} <- normalize_sort_direction(raw_dir) do
+        {:ok, field, norm_dir}
+      else
+        _ -> :no_match
+      end
+    end
+
+    defp normalize_sort_direction(:asc), do: {:ok, :asc_nils_last}
+    defp normalize_sort_direction(:desc), do: {:ok, :desc_nils_first}
+    defp normalize_sort_direction(:asc_nils_first), do: {:ok, :asc_nils_first}
+    defp normalize_sort_direction(:asc_nils_last), do: {:ok, :asc_nils_last}
+    defp normalize_sort_direction(:desc_nils_first), do: {:ok, :desc_nils_first}
+    defp normalize_sort_direction(:desc_nils_last), do: {:ok, :desc_nils_last}
+    defp normalize_sort_direction(_), do: :no_match
+
+    defp order_preserving_attribute?(resource, field) do
+      case Ash.Resource.Info.attribute(resource, field) do
+        %Attribute{type: type, constraints: constraints} ->
+          {kind, _} = Codec.unwrap_type(type, constraints)
+
+          kind in @order_preserving_kinds or
+            (is_atom(kind) and Code.ensure_loaded?(kind) and
+               function_exported?(kind, :xitdb_index_key, 2))
+
+        _ ->
+          false
+      end
+    end
+
+    defp match_ordered_index_spec(
+           resource,
+           %{fields: fields} = index_spec,
+           sort_field,
+           direction,
+           single_sort_term?,
+           eq_map,
+           range_map
+         ) do
+      {prefix_fields, remaining} =
+        Enum.split_while(fields, fn f ->
+          f != sort_field and
+            case Map.get(eq_map, f) do
+              [single] -> exact_index_literal?(Ash.Resource.Info.attribute(resource, f), single)
+              _ -> false
+            end
+        end)
+
+      case remaining do
+        [^sort_field | rest] when rest == [] or single_sort_term? ->
+          prefix_vals = Enum.map(prefix_fields, fn f -> hd(Map.fetch!(eq_map, f)) end)
+          sort_attr = Ash.Resource.Info.attribute(resource, sort_field)
+          range_spec = sanitize_ordered_range_spec(Map.get(range_map, sort_field), sort_attr)
+
+          [
+            %{
+              index_spec: index_spec,
+              prefix_vals: prefix_vals,
+              sort_field: sort_field,
+              direction: direction,
+              range_spec: range_spec
+            }
+          ]
+
+        _ ->
+          []
+      end
+    end
+
+    defp sanitize_ordered_range_spec(nil, _attr), do: nil
+
+    defp sanitize_ordered_range_spec(%{min: min_spec, max: max_spec}, attr) do
+      clean_min = if exact_bound?(attr, min_spec), do: min_spec, else: :unbounded
+      clean_max = if exact_bound?(attr, max_spec), do: max_spec, else: :unbounded
+
+      if clean_min == :unbounded and clean_max == :unbounded,
+        do: nil,
+        else: %{min: clean_min, max: clean_max}
+    end
+
+    defp exact_bound?(_attr, :unbounded), do: true
+    defp exact_bound?(attr, {_inc, val}), do: exact_index_literal?(attr, val)
+
+    @doc false
+    @spec filter_covered_by_eq_index?(Ash.Filter.t() | nil, module(), map(), map()) :: boolean()
+    def filter_covered_by_eq_index?(nil, _resource, _index_spec, _eq_map), do: false
+
+    def filter_covered_by_eq_index?(filter, resource, %{fields: fields}, eq_map) do
+      conjuncts = extract_top_level_conjuncts(filter)
+      field_set = MapSet.new(fields)
+
+      conjuncts != [] and
+        Enum.all?(conjuncts, fn node ->
+          case extract_predicate(node) do
+            {:eq, col, val} ->
+              attr = Ash.Resource.Info.attribute(resource, col)
+
+              MapSet.member?(field_set, col) and Map.has_key?(eq_map, col) and
+                exact_index_literal?(attr, val)
+
+            {:in, col, vals} ->
+              attr = Ash.Resource.Info.attribute(resource, col)
+
+              MapSet.member?(field_set, col) and Map.has_key?(eq_map, col) and
+                Enum.all?(vals, &exact_index_literal?(attr, &1))
+
+            _ ->
+              false
+          end
+        end)
+    end
+
+    defp exact_index_literal?(nil, _val), do: false
+
+    defp exact_index_literal?(%Attribute{type: type, constraints: constraints} = attr, val) do
+      if not indexable_literal?(attr, val) do
+        false
+      else
+        {kind, unwrapped_constraints} = Codec.unwrap_type(type, constraints)
+        precision = Keyword.get(unwrapped_constraints || [], :precision, :second)
+
+        case {kind, val} do
+          {:string, %Ash.CiString{}} ->
+            false
+
+          {:float, %Decimal{}} ->
+            false
+
+          {:float, int} when is_integer(int) and abs(int) > 9_007_199_254_740_992 ->
+            false
+
+          {:uuid, bin} when is_binary(bin) ->
+            String.downcase(bin) == bin
+
+          {k, %DateTime{microsecond: {us, _}}}
+          when k in [:utc_datetime, :datetime] and precision != :microsecond and us != 0 ->
+            false
+
+          {:time, %Time{microsecond: {us, _}}}
+          when precision != :microsecond and us != 0 ->
+            false
+
+          _ ->
+            true
+        end
       end
     end
 
@@ -316,8 +575,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
     defp extract_predicate(%In{left: left, right: right}) do
       if local_attr_ref?(left) and is_enum_of_literals?(right) do
-        vals = Enum.to_list(right)
-        if Enum.any?(vals, &is_nil/1), do: :skip, else: {:in, attr_ref_name(left), vals}
+        {:in, attr_ref_name(left), Enum.reject(right, &is_nil/1)}
       else
         :skip
       end
@@ -448,7 +706,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     defp merge_range(range_acc, _col, _side, _bound, nil), do: range_acc
 
     defp merge_range(range_acc, col, bound_side, {_kind, bound_val} = bound, %Attribute{} = attr) do
-      if not indexable_literal?(attr, bound_val) do
+      if not exact_index_literal?(attr, bound_val) do
         range_acc
       else
         current = Map.get(range_acc, col, %{min: :unbounded, max: :unbounded})

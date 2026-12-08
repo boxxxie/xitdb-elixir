@@ -275,5 +275,38 @@ if Code.ensure_loaded?(Ash.DataLayer) do
               at_checkpoint: :with_nil_overrides
             )
     end
+
+    scenario "sorted top-K directory reads, zero-hydration counts, nil-org preloads, and pre-upgrade index backfill" do
+      @given firm("Apex Capital", domain: "apex.ca", mandate: "Private credit")
+      @given firm("Boreal Partners", domain: "boreal.ca", mandate: "Infrastructure")
+      @given firm("Cedar Creek", domain: "cedar.ca", mandate: "Real assets")
+      @given firm("Delta Ventures", domain: "delta.ca", mandate: "Growth equity")
+      @given member("Apex Member", firm: "Apex Capital", headline: "Managing Director")
+      @given member("Independent Member", headline: "Independent Allocator")
+
+      @then top_organizations_in_reverse_alphabetical_order(
+              limit: 2,
+              expected: ["Delta Ventures", "Cedar Creek"]
+            )
+      @then organization_count_is(4, zero_hydration: true)
+      @then loading_member_organizations_avoids_full_scans([
+              {"Independent Member", nil},
+              {"Apex Member", "Apex Capital"}
+            ])
+
+      @upon simulating_pre_upgrade_missing_organization_name_index()
+      @then top_organizations_in_reverse_alphabetical_order(
+              limit: 2,
+              expected: ["Delta Ventures", "Cedar Creek"],
+              allow_fallback: true
+            )
+
+      @upon backfilling_organization_indexes()
+      @then organization_index_backfill_was_idempotent(4)
+      @then top_organizations_in_reverse_alphabetical_order(
+              limit: 2,
+              expected: ["Delta Ventures", "Cedar Creek"]
+            )
+    end
   end
 end

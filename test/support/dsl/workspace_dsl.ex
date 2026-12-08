@@ -531,6 +531,85 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
+    def simulating_pre_upgrade_missing_organization_name_index(%World{} = ctx) do
+      :ok = WorkspaceDriver.drop_organization_name_index_slot()
+      ctx
+    end
+
+    def backfilling_organization_indexes(%World{} = ctx) do
+      {first_stats, second_stats} = WorkspaceDriver.backfill_organization_indexes()
+      %World{ctx | last_result: {:backfill, first_stats, second_stats}}
+    end
+
+    defmacro top_organizations_in_reverse_alphabetical_order(ctx_ast, opts) do
+      quote line: __CALLER__.line do
+        %World{} = ctx = unquote(ctx_ast)
+        opts = unquote(opts)
+        limit = Keyword.fetch!(opts, :limit)
+        expected = Keyword.fetch!(opts, :expected)
+        allow_fallback? = Keyword.get(opts, :allow_fallback, false)
+
+        {names, stats} = WorkspaceDriver.list_top_organizations_desc(limit)
+        assert names == expected
+
+        if allow_fallback? do
+          assert stats.narrowing_strategy == :full_scan
+        else
+          assert stats.narrowing_strategy == :ordered_index
+          assert stats.hydrated_count == limit
+        end
+
+        ctx
+      end
+    end
+
+    defmacro organization_count_is(ctx_ast, expected_count, opts \\ []) do
+      quote line: __CALLER__.line do
+        %World{} = ctx = unquote(ctx_ast)
+        {count, events} = WorkspaceDriver.count_organizations_with_telemetry()
+        assert count == unquote(expected_count)
+
+        if Keyword.get(unquote(opts), :zero_hydration, false) do
+          assert [%{fast_count?: true}] = events
+        end
+
+        ctx
+      end
+    end
+
+    defmacro loading_member_organizations_avoids_full_scans(ctx_ast, expected_by_member) do
+      quote line: __CALLER__.line do
+        %World{} = ctx = unquote(ctx_ast)
+        expected_pairs = unquote(expected_by_member)
+
+        profiles =
+          Enum.map(expected_pairs, fn {label, _firm} -> Map.fetch!(ctx.members, label) end)
+
+        {loaded, org_strategies} =
+          WorkspaceDriver.load_member_organizations_with_telemetry(profiles)
+
+        assert Enum.map(loaded, &(&1.organization && &1.organization.name)) ==
+                 Enum.map(expected_pairs, fn {_label, firm} -> firm end)
+
+        assert org_strategies == [:pk]
+        refute :full_scan in org_strategies
+        ctx
+      end
+    end
+
+    defmacro organization_index_backfill_was_idempotent(ctx_ast, expected_scanned) do
+      quote line: __CALLER__.line do
+        %World{} = ctx = unquote(ctx_ast)
+
+        assert {:backfill,
+                %{backfilled_indexes: ["attr_name"], records_scanned: scanned, skipped?: false},
+                %{backfilled_indexes: [], records_scanned: 0, skipped?: true}} = ctx.last_result
+
+        assert scanned == unquote(expected_scanned)
+        ctx
+      end
+    end
+
     # -- Unique Identity Helpers --
 
     defp unique_domain(%World{test_id: tid}, domain), do: "#{tid}-#{domain}"

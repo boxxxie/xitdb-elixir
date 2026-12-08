@@ -220,39 +220,153 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         %__MODULE__{} = query = normalize_domain(query, resource)
         %Plan{} = plan = Planner.plan(query, resource)
 
-        with raw_cursors = execute_narrowing(db_or_cursor, plan.narrowing, query.tenant, resource),
-             candidate_count = length(raw_cursors),
-             {:ok, hydrated} <-
-               stage2_hydrate(raw_cursors, query, resource, plan.hydration_attrs),
-             hydrated_count = length(hydrated),
-             {:ok, prefiltered, residual_filter} <-
-               stage3_prefilter(db_or_cursor, hydrated, query, resource),
-             prefiltered_count = length(prefiltered),
-             {stage4_query, post_slice_query} <-
-               partition_derived_work(query, residual_filter, resource),
-             {:ok, enriched_and_filtered} <-
-               stage4_enrich_and_filter(
-                 db_or_cursor,
-                 prefiltered,
-                 residual_filter,
-                 stage4_query,
-                 resource
-               ),
-             ordered = stage5_order_and_slice(enriched_and_filtered, query, resource),
-             {:ok, post_enriched} <-
-               attach_derived(db_or_cursor, ordered, post_slice_query, resource) do
-          projected = stage6_project(post_enriched, query, resource, plan.hydration_attrs)
+        case plan.narrowing do
+          {:ordered_index, ordered_spec} ->
+            execute_ordered_index(db_or_cursor, query, plan, ordered_spec, resource)
 
-          {:ok, projected,
-           %{
-             narrowing_strategy: plan.strategy,
-             candidate_count: candidate_count,
-             hydrated_count: hydrated_count,
-             prefiltered_count: prefiltered_count,
-             result_count: length(projected)
-           }}
+          _ ->
+            execute_standard_plan(db_or_cursor, query, plan, resource)
         end
       end)
+    end
+
+    defp execute_standard_plan(db_or_cursor, query, %Plan{} = plan, resource) do
+      with {raw_cursors, effective_strategy} =
+             execute_narrowing_with_strategy(
+               db_or_cursor,
+               plan.strategy,
+               plan.narrowing,
+               query.tenant,
+               resource
+             ),
+           candidate_count = length(raw_cursors),
+           {:ok, hydrated} <-
+             stage2_hydrate(raw_cursors, query, resource, plan.hydration_attrs),
+           hydrated_count = length(hydrated),
+           {:ok, prefiltered, residual_filter} <-
+             stage3_prefilter(db_or_cursor, hydrated, query, resource),
+           prefiltered_count = length(prefiltered),
+           {stage4_query, post_slice_query} <-
+             partition_derived_work(query, residual_filter, resource),
+           {:ok, enriched_and_filtered} <-
+             stage4_enrich_and_filter(
+               db_or_cursor,
+               prefiltered,
+               residual_filter,
+               stage4_query,
+               resource
+             ),
+           ordered = stage5_order_and_slice(enriched_and_filtered, query, resource),
+           {:ok, post_enriched} <-
+             attach_derived(db_or_cursor, ordered, post_slice_query, resource) do
+        projected = stage6_project(post_enriched, query, resource, plan.hydration_attrs)
+
+        {:ok, projected,
+         %{
+           narrowing_strategy: effective_strategy,
+           candidate_count: candidate_count,
+           hydrated_count: hydrated_count,
+           prefiltered_count: prefiltered_count,
+           result_count: length(projected)
+         }}
+      end
+    end
+
+    defp execute_ordered_index(db_or_cursor, query, %Plan{} = plan, ordered_spec, resource) do
+      case Indexer.stream_secondary_ordered(db_or_cursor, resource, ordered_spec, query.tenant) do
+        :missing_index ->
+          Xitdb.Fallback.run(
+            :ash_missing_secondary_index,
+            %{resource: resource, fields: ordered_spec.index_spec.fields},
+            fn ->
+              execute_standard_plan(
+                db_or_cursor,
+                query,
+                %{plan | strategy: :full_scan, narrowing: :full_scan},
+                resource
+              )
+            end
+          )
+
+        {:ok, buckets_stream} ->
+          target_count = (query.offset || 0) + query.limit
+          {stage4_query, post_slice_query} = partition_derived_work(query, query.filter, resource)
+          hydrate_ctx = build_hydrate_context(query.tenant, resource, plan.hydration_attrs)
+
+          init_acc = %{
+            seen: MapSet.new(),
+            collected_rev: [],
+            collected_count: 0,
+            candidate_count: 0,
+            hydrated_count: 0,
+            prefiltered_count: 0
+          }
+
+          reduce_res =
+            Enum.reduce_while(buckets_stream, {:ok, init_acc}, fn bucket_ids, {:ok, acc} ->
+              new_ids = Enum.reject(bucket_ids, &MapSet.member?(acc.seen, &1))
+
+              if new_ids == [] do
+                {:cont, {:ok, acc}}
+              else
+                next_seen = Enum.reduce(new_ids, acc.seen, &MapSet.put(&2, &1))
+                raw_cursors = doc_ids_to_cursors(db_or_cursor, resource, new_ids, query.tenant)
+                cand_delta = length(raw_cursors)
+
+                with {:ok, hydrated} <-
+                       stage2_hydrate_with_context(raw_cursors, query.tenant, hydrate_ctx),
+                     hyd_delta = length(hydrated),
+                     {:ok, prefiltered, residual_filter} <-
+                       stage3_prefilter(db_or_cursor, hydrated, query, resource),
+                     pre_delta = length(prefiltered),
+                     {:ok, surviving} <-
+                       stage4_enrich_and_filter(
+                         db_or_cursor,
+                         prefiltered,
+                         residual_filter,
+                         stage4_query,
+                         resource
+                       ) do
+                  surv_count = length(surviving)
+                  next_count = acc.collected_count + surv_count
+
+                  next_acc = %{
+                    seen: next_seen,
+                    collected_rev: Enum.reverse(surviving, acc.collected_rev),
+                    collected_count: next_count,
+                    candidate_count: acc.candidate_count + cand_delta,
+                    hydrated_count: acc.hydrated_count + hyd_delta,
+                    prefiltered_count: acc.prefiltered_count + pre_delta
+                  }
+
+                  if next_count >= target_count do
+                    {:halt, {:ok, next_acc}}
+                  else
+                    {:cont, {:ok, next_acc}}
+                  end
+                else
+                  {:error, _} = err -> {:halt, err}
+                end
+              end
+            end)
+
+          with {:ok, final_acc} <- reduce_res,
+               collected = Enum.reverse(final_acc.collected_rev),
+               ordered = stage5_order_and_slice(collected, query, resource),
+               {:ok, post_enriched} <-
+                 attach_derived(db_or_cursor, ordered, post_slice_query, resource) do
+            projected = stage6_project(post_enriched, query, resource, plan.hydration_attrs)
+
+            {:ok, projected,
+             %{
+               narrowing_strategy: :ordered_index,
+               candidate_count: final_acc.candidate_count,
+               hydrated_count: final_acc.hydrated_count,
+               prefiltered_count: final_acc.prefiltered_count,
+               result_count: length(projected)
+             }}
+          end
+      end
     end
 
     @doc """
@@ -260,18 +374,30 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     """
     @spec execute_aggregates(term(), t(), [Aggregate.t()], module()) ::
             {:ok, map()} | {:error, term()}
-    def execute_aggregates(
+    def execute_aggregates(db_or_cursor, %__MODULE__{} = query, aggregates, resource)
+        when is_list(aggregates) and is_atom(resource) do
+      case execute_aggregates_with_stats(db_or_cursor, query, aggregates, resource) do
+        {:ok, results, _stats} -> {:ok, results}
+        {:error, _} = err -> err
+      end
+    end
+
+    @doc false
+    @spec execute_aggregates_with_stats(term(), t(), [Aggregate.t()], module()) ::
+            {:ok, map(), %{fast_count?: boolean()}} | {:error, term()}
+    def execute_aggregates_with_stats(
           _db_or_cursor,
           %__MODULE__{context: %{__stub_empty__: true}},
           _aggregates,
           _resource
         ) do
-      {:ok, %{}}
+      {:ok, %{}, %{fast_count?: true}}
     end
 
-    def execute_aggregates(_db_or_cursor, %__MODULE__{}, [], _resource), do: {:ok, %{}}
+    def execute_aggregates_with_stats(_db_or_cursor, %__MODULE__{}, [], _resource),
+      do: {:ok, %{}, %{fast_count?: true}}
 
-    def execute_aggregates(db_or_cursor, %__MODULE__{} = query, aggregates, resource)
+    def execute_aggregates_with_stats(db_or_cursor, %__MODULE__{} = query, aggregates, resource)
         when is_list(aggregates) and is_atom(resource) do
       bind_snapshot_if_needed(db_or_cursor, resource, fn ->
         %__MODULE__{} = query = normalize_domain(query, resource)
@@ -281,15 +407,116 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
         base_query = %{filter_sort_query | limit: nil, offset: nil, select: nil}
 
-        case execute(db_or_cursor, base_query, resource) do
-          {:ok, records} ->
-            evaluate_query_aggregates(records, aggregates, query, resource)
+        case try_fast_count_aggregates(db_or_cursor, base_query, aggregates, resource) do
+          {:ok, result_map} ->
+            {:ok, result_map, %{fast_count?: true}}
 
-          {:error, _} = err ->
-            err
+          :fallback ->
+            case execute(db_or_cursor, base_query, resource) do
+              {:ok, records} ->
+                case evaluate_query_aggregates(records, aggregates, query, resource) do
+                  {:ok, results} -> {:ok, results, %{fast_count?: false}}
+                  {:error, _} = err -> err
+                end
+
+              {:error, _} = err ->
+                err
+            end
         end
       end)
     end
+
+    defp try_fast_count_aggregates(db_or_cursor, %__MODULE__{} = base_query, aggregates, resource) do
+      simple_counts? =
+        base_query.distinct in [nil, []] and
+          not attribute_multitenancy_active?(resource, base_query.tenant) and
+          Enum.all?(aggregates, &simple_count_aggregate?/1)
+
+      if not simple_counts? do
+        :fallback
+      else
+        plan = Planner.plan(base_query, resource)
+
+        case resolve_fast_count(db_or_cursor, base_query, plan, resource) do
+          {:ok, count} ->
+            {:ok, Map.new(aggregates, fn agg -> {agg.name, count} end)}
+
+          :fallback ->
+            :fallback
+        end
+      end
+    end
+
+    defp simple_count_aggregate?(%Aggregate{kind: :count} = agg) do
+      is_nil(agg.field) and not Map.get(agg, :uniq?, false) and
+        (is_nil(agg.query) or (is_nil(agg.query.filter) and agg.query.distinct in [nil, []]))
+    end
+
+    defp simple_count_aggregate?(_), do: false
+
+    defp attribute_multitenancy_active?(resource, tenant) do
+      Ash.Resource.Info.multitenancy_strategy(resource) == :attribute and
+        (not is_nil(tenant) or not Ash.Resource.Info.multitenancy_global?(resource))
+    end
+
+    defp resolve_fast_count(_db_or_cursor, _query, %Plan{strategy: :empty}, _resource),
+      do: {:ok, 0}
+
+    defp resolve_fast_count(
+           db_or_cursor,
+           %__MODULE__{filter: nil, tenant: tenant},
+           %Plan{strategy: :full_scan},
+           resource
+         ) do
+      {:ok, Indexer.count_collection(db_or_cursor, resource, tenant)}
+    end
+
+    defp resolve_fast_count(
+           db_or_cursor,
+           %__MODULE__{filter: filter, tenant: tenant},
+           %Plan{narrowing: {:secondary_index, ops}, eq_map: eq_map},
+           resource
+         ) do
+      Enum.find_value(ops, :fallback, fn
+        {:eq, index_spec, val_lists} ->
+          if Planner.filter_covered_by_eq_index?(filter, resource, index_spec, eq_map) do
+            case Indexer.count_secondary_eq(db_or_cursor, resource, index_spec, val_lists, tenant) do
+              {:ok, count} -> {:ok, count}
+              :missing_index -> nil
+            end
+          end
+
+        _ ->
+          nil
+      end)
+    end
+
+    defp resolve_fast_count(
+           db_or_cursor,
+           %__MODULE__{filter: filter, tenant: tenant},
+           %Plan{narrowing: {:pk, pk_values}, eq_map: eq_map},
+           resource
+         ) do
+      [pk_name | _] = Ash.Resource.Info.primary_key(resource)
+
+      if Planner.filter_covered_by_eq_index?(filter, resource, %{fields: [pk_name]}, eq_map) do
+        pk_attr = Ash.Resource.Info.attribute(resource, pk_name)
+
+        count =
+          pk_values
+          |> Enum.reject(&is_nil/1)
+          |> Enum.uniq_by(&Codec.encode_pk_doc_id(pk_attr, &1))
+          |> Enum.count(fn pk_val ->
+            match?({:ok, _}, Indexer.fetch_cursor(db_or_cursor, resource, pk_val, tenant))
+          end)
+
+        {:ok, count}
+      else
+        :fallback
+      end
+    end
+
+    defp resolve_fast_count(_db_or_cursor, _query, _plan, _resource), do: :fallback
 
     defp bind_snapshot_if_needed(db_or_cursor, resource, fun) do
       snapshot_handle =
@@ -316,6 +543,42 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     # ==========================================================================
     # Stage 1: Index / Primary-Key / Unique-Identity Narrowing
     # ==========================================================================
+
+    defp execute_narrowing_with_strategy(
+           db_or_cursor,
+           _strategy,
+           {:secondary_index, secondary_ops},
+           tenant,
+           resource
+         ) do
+      case execute_secondary_ops(db_or_cursor, resource, secondary_ops, tenant) do
+        :empty ->
+          {[], :secondary_index}
+
+        {:missing_index, fields} ->
+          Xitdb.Fallback.run(
+            :ash_missing_secondary_index,
+            %{resource: resource, fields: fields},
+            fn -> {Indexer.all_cursors(db_or_cursor, resource, tenant), :full_scan} end
+          )
+
+        {:partial_doc_ids, doc_ids, missing_fields} ->
+          Xitdb.Fallback.run(
+            :ash_missing_secondary_index,
+            %{resource: resource, fields: missing_fields},
+            fn ->
+              {doc_ids_to_cursors(db_or_cursor, resource, doc_ids, tenant), :secondary_index}
+            end
+          )
+
+        {:doc_ids, doc_ids} ->
+          {doc_ids_to_cursors(db_or_cursor, resource, doc_ids, tenant), :secondary_index}
+      end
+    end
+
+    defp execute_narrowing_with_strategy(db_or_cursor, strategy, narrowing, tenant, resource) do
+      {execute_narrowing(db_or_cursor, narrowing, tenant, resource), strategy}
+    end
 
     defp execute_narrowing(_db_or_cursor, :empty, _tenant, _resource), do: []
 
@@ -366,16 +629,25 @@ if Code.ensure_loaded?(Ash.DataLayer) do
           :empty ->
             []
 
+          {:missing_index, fields} ->
+            Xitdb.Fallback.run(
+              :ash_missing_secondary_index,
+              %{resource: resource, fields: fields},
+              fn -> cursors end
+            )
+
+          {:partial_doc_ids, allowed_ids, missing_fields} ->
+            Xitdb.Fallback.run(
+              :ash_missing_secondary_index,
+              %{resource: resource, fields: missing_fields},
+              fn ->
+                Enum.filter(cursors, fn {doc_id, _} -> MapSet.member?(allowed_ids, doc_id) end)
+              end
+            )
+
           {:doc_ids, allowed_ids} ->
             Enum.filter(cursors, fn {doc_id, _} -> MapSet.member?(allowed_ids, doc_id) end)
         end
-      end
-    end
-
-    defp execute_narrowing(db_or_cursor, {:secondary_index, secondary_ops}, tenant, resource) do
-      case execute_secondary_ops(db_or_cursor, resource, secondary_ops, tenant) do
-        :empty -> []
-        {:doc_ids, doc_ids} -> doc_ids_to_cursors(db_or_cursor, resource, doc_ids, tenant)
       end
     end
 
@@ -404,21 +676,63 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     end
 
     defp execute_secondary_ops(db_or_cursor, resource, ops, tenant) do
-      Enum.reduce_while(ops, nil, fn op, acc ->
-        ids = execute_secondary_op(db_or_cursor, resource, op, tenant)
+      {present_ops, missing_fields, _non_empty_cache} =
+        Enum.reduce(ops, {[], [], :unset}, fn op, {present_acc, missing_acc, non_empty_cache} ->
+          index_spec = elem(op, 1)
 
-        merged =
-          case acc do
-            nil -> ids
-            {:doc_ids, prev} -> MapSet.intersection(prev, ids)
+          if Indexer.index_slot_present?(db_or_cursor, resource, index_spec, tenant) do
+            {[op | present_acc], missing_acc, non_empty_cache}
+          else
+            non_empty? =
+              case non_empty_cache do
+                :unset -> Indexer.collection_non_empty?(db_or_cursor, resource, tenant)
+                cached -> cached
+              end
+
+            if non_empty? do
+              {present_acc, [index_spec.fields | missing_acc], true}
+            else
+              {[op | present_acc], missing_acc, false}
+            end
           end
+        end)
 
-        if MapSet.size(merged) == 0 do
-          {:halt, :empty}
-        else
-          {:cont, {:doc_ids, merged}}
-        end
-      end)
+      present_ops = Enum.reverse(present_ops)
+      missing_fields = Enum.reverse(missing_fields)
+
+      case present_ops do
+        [] ->
+          {:missing_index, hd(missing_fields)}
+
+        _ ->
+          res =
+            Enum.reduce_while(present_ops, nil, fn op, acc ->
+              ids = execute_secondary_op(db_or_cursor, resource, op, tenant)
+
+              merged =
+                case acc do
+                  nil -> ids
+                  {:doc_ids, prev} -> MapSet.intersection(prev, ids)
+                end
+
+              if MapSet.size(merged) == 0 do
+                {:halt, :empty}
+              else
+                {:cont, {:doc_ids, merged}}
+              end
+            end)
+
+          case {res, missing_fields} do
+            {:empty, _} ->
+              :empty
+
+            {{:doc_ids, doc_ids}, []} ->
+              {:doc_ids, doc_ids}
+
+            {{:doc_ids, doc_ids}, [first_missing | _]} ->
+              {:partial_doc_ids, doc_ids, first_missing}
+          end
+      end
     end
 
     defp execute_secondary_op(db_or_cursor, resource, {:eq, index_spec, val_lists}, tenant) do
@@ -455,11 +769,25 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     # ==========================================================================
 
     defp stage2_hydrate(raw_cursors, %__MODULE__{tenant: tenant}, resource, only_attrs) do
-      strategy = Ash.Resource.Info.multitenancy_strategy(resource)
-      global? = Ash.Resource.Info.multitenancy_global?(resource)
-      tenant_attr = Ash.Resource.Info.multitenancy_attribute(resource)
-      read_plan = Codec.compile_read_plan(resource, only_attrs, tenant)
+      ctx = build_hydrate_context(tenant, resource, only_attrs)
+      stage2_hydrate_with_context(raw_cursors, tenant, ctx)
+    end
 
+    defp build_hydrate_context(tenant, resource, only_attrs) do
+      %{
+        strategy: Ash.Resource.Info.multitenancy_strategy(resource),
+        global?: Ash.Resource.Info.multitenancy_global?(resource),
+        tenant_attr: Ash.Resource.Info.multitenancy_attribute(resource),
+        read_plan: Codec.compile_read_plan(resource, only_attrs, tenant)
+      }
+    end
+
+    defp stage2_hydrate_with_context(raw_cursors, tenant, %{
+           strategy: strategy,
+           global?: global?,
+           tenant_attr: tenant_attr,
+           read_plan: read_plan
+         }) do
       raw_cursors
       |> Enum.reduce_while({:ok, []}, fn {_doc_id, cursor}, {:ok, acc} ->
         case Codec.from_cursor_fast(read_plan, cursor, tenant) do
