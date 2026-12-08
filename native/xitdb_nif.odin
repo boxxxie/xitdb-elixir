@@ -11402,6 +11402,217 @@ odin_nif_sorted_map_seek :: proc "c" (env: ErlNifEnv, argc: c.int, argv: [^]ERL_
 	return nif_make_tuple3(env, ATOM_OK, list_term, next_cursor_term)
 }
 
+// `nif_sorted_map_seek_reverse(db_ref, slot_tag_id, slot_val_int, upper_key_or_nil, limit_int)` or
+// `nif_sorted_map_seek_reverse(db_ref, slot_tag_id, slot_val_int, upper_key_or_nil, limit_int, inclusive_bool)` or
+// `nif_sorted_map_seek_reverse(db_ref, slot_tag_id, slot_val_int, upper_key_or_nil, limit_int, inclusive_bool, decode_children_bool)` ->
+// `{:ok, [{key_bin, tag_id, slot_val} | {key_bin, decoded_val}, ...], prev_cursor_or_nil} | {:error, reason}`
+@(export)
+odin_nif_sorted_map_seek_reverse :: proc "c" (env: ErlNifEnv, argc: c.int, argv: [^]ERL_NIF_TERM) -> ERL_NIF_TERM {
+	context = runtime.default_context()
+	defer free_all(context.temp_allocator)
+	arena_alloc := context.temp_allocator
+	context.allocator = arena_alloc
+
+	if argc != 5 && argc != 6 && argc != 7 {
+		return make_err(env, "badarg")
+	}
+
+	inclusive := true
+	if argc >= 6 {
+		if argv[5] == ATOM_TRUE {
+			inclusive = true
+		} else if argv[5] == ATOM_FALSE {
+			inclusive = false
+		} else {
+			return make_err(env, "badarg")
+		}
+	}
+
+	decode_children := false
+	if argc == 7 {
+		if argv[6] == ATOM_TRUE {
+			decode_children = true
+		} else if argv[6] == ATOM_FALSE {
+			decode_children = false
+		} else {
+			return make_err(env, "badarg")
+		}
+	}
+
+	tag_int: i64 = 0
+	val_int: i64 = 0
+	limit_int: i64 = 0
+	if nif_get_int64(env, argv[1], &tag_int) == 0 ||
+	   nif_get_int64(env, argv[2], &val_int) == 0 ||
+	   nif_get_int64(env, argv[4], &limit_int) == 0 {
+		return make_err(env, "badarg")
+	}
+
+	has_upper := false
+	upper_key := ""
+	if argv[3] != ATOM_NIL {
+		ok_u: bool
+		upper_key, ok_u = get_string_from_binary(env, argv[3])
+		if !ok_u {
+			return make_err(env, "badarg")
+		}
+		has_upper = true
+	}
+
+	handle, ok := acquire_rlock(env, argv[0])
+	if !ok {
+		return make_err(env, "closed")
+	}
+	defer nif_rwlock_runlock(handle.rwlock)
+
+	slot, _, is_empty, r_err, err_reason := resolve_slot_arg(handle, tag_int, val_int)
+	if r_err != nil {
+		return make_xitdb_err(env, r_err)
+	}
+	if err_reason != "" {
+		return make_err(env, err_reason)
+	}
+
+	if slot.tag != .Sorted_Map && slot.tag != .None {
+		return make_err(env, "unsupported")
+	}
+
+	if is_empty || slot.tag == .None || limit_int <= 0 {
+		empty_list := nif_make_list_from_array(env, nil, 0)
+		return nif_make_tuple3(env, ATOM_OK, empty_list, ATOM_NIL)
+	}
+
+	cur := xitdb.Read_Cursor{
+		slot_ptr = xitdb.Slot_Pointer{position = nil, slot = slot},
+		db       = &handle.db,
+	}
+
+	sm_col, sm_err := xitdb.read_sorted_map_init(cur)
+	if sm_err != nil {
+		return make_xitdb_err(env, sm_err)
+	}
+
+	it, it_alloc_err := nif_alloc_cursor_iterator(arena_alloc)
+	if it_alloc_err != nil {
+		return make_xitdb_err(env, it_alloc_err)
+	}
+	if has_upper {
+		if it_err := xitdb.cursor_iterator_sorted_reverse_from_key_init(it, sm_col.cursor, transmute([]u8)upper_key, inclusive); it_err != nil {
+			return make_xitdb_err(env, it_err)
+		}
+	} else {
+		if it_err := xitdb.cursor_iterator_sorted_reverse_from_index_init(it, sm_col.cursor, -1); it_err != nil {
+			return make_xitdb_err(env, it_err)
+		}
+	}
+
+	child_it: ^xitdb.Cursor_Iterator = nil
+	if decode_children {
+		child_alloc_err: xitdb.Error
+		child_it, child_alloc_err = nif_alloc_cursor_iterator(arena_alloc)
+		if child_alloc_err != nil {
+			return make_xitdb_err(env, child_alloc_err)
+		}
+	}
+
+	item_buf: [64]ERL_NIF_TERM = ---
+	item_len := 0
+	item_dyn: [dynamic]ERL_NIF_TERM
+	using_dyn := false
+	defer if using_dyn {
+		delete(item_dyn)
+	}
+	prev_cursor_term: ERL_NIF_TERM = ATOM_NIL
+	emitted: i64 = 0
+	total_fused: i64 = 0
+	sb_buf: [128]u8 = ---
+	codec_err := ""
+
+	for {
+		prev_maybe, n_err := xitdb.cursor_iterator_prev(it)
+		if n_err != nil {
+			return make_xitdb_err(env, n_err)
+		}
+		elem_cur, has_prev := prev_maybe.?
+		if !has_prev {
+			break
+		}
+
+		key_cur, val_cur, kv_err := xitdb.cursor_read_kv_pair_slots(elem_cur)
+		if kv_err != nil {
+			return make_xitdb_err(env, kv_err)
+		}
+		k_str, k_err := read_key_cursor_string(key_cur, sb_buf[:])
+		if k_err != nil {
+			return make_xitdb_err(env, k_err)
+		}
+
+		if emitted == limit_int {
+			prev_cursor_term = make_binary(env, k_str)
+			break
+		}
+
+		val_slot := val_cur.slot_ptr.slot
+		entry_term: ERL_NIF_TERM
+		if is_container_tag(val_slot.tag) {
+			fused := false
+			if decode_children && total_fused < MAX_FUSED_TOTAL_ENTRIES {
+				budget := min(i64(MAX_FUSED_CHILD_ENTRIES), i64(MAX_FUSED_TOTAL_ENTRIES) - total_fused)
+				children_term, child_cnt, exceeded, c_err := decode_child_container_entries_term(
+					env,
+					&handle.db,
+					val_slot,
+					budget,
+					arena_alloc,
+					&codec_err,
+					child_it,
+				)
+				if c_err != nil {
+					if len(codec_err) > 0 {
+						return make_err(env, codec_err)
+					}
+					return make_xitdb_err(env, c_err)
+				}
+				total_fused += child_cnt
+				if !exceeded {
+					entry_term = nif_make_tuple2(env, make_binary(env, k_str), children_term)
+					fused = true
+				}
+			}
+			if !fused {
+				entry_term = nif_make_tuple3(
+					env,
+					make_binary(env, k_str),
+					nif_make_int64(env, i64(u8(val_slot.tag))),
+					nif_make_int64(env, val_slot.value),
+				)
+			}
+		} else {
+			val_term, vt_err := slot_to_term(env, &handle.db, val_slot, false, &codec_err)
+			if vt_err != nil {
+				if len(codec_err) > 0 {
+					return make_err(env, codec_err)
+				}
+				return make_xitdb_err(env, vt_err)
+			}
+			entry_term = nif_make_tuple2(env, make_binary(env, k_str), val_term)
+		}
+
+		push_nif_term(
+			item_buf[:],
+			&item_len,
+			&item_dyn,
+			&using_dyn,
+			entry_term,
+			arena_alloc,
+		)
+		emitted += 1
+	}
+
+	list_term := make_list_from_term_buf(env, item_buf[:], item_len, item_dyn, using_dyn)
+	return nif_make_tuple3(env, ATOM_OK, list_term, prev_cursor_term)
+}
+
 // `nif_bm25_search(db_ref, root_tag_id, root_val_int, collection_bin, query_terms, limit_int, opts_map)` ->
 // `{:ok, [{doc_key_bin, score_float}, ...]} | {:error, reason}`
 @(export)

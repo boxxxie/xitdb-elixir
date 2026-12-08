@@ -29,6 +29,7 @@ extern ERL_NIF_TERM odin_nif_history_of(ErlNifEnv* env, int argc, const ERL_NIF_
 extern ERL_NIF_TERM odin_nif_query_datalog(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
 extern ERL_NIF_TERM odin_nif_compact(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
 extern ERL_NIF_TERM odin_nif_sorted_map_seek(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
+extern ERL_NIF_TERM odin_nif_sorted_map_seek_reverse(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
 extern ERL_NIF_TERM odin_nif_bm25_search(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
 
 static void xitdb_resource_dtor(ErlNifEnv* env, void* obj) {
@@ -429,9 +430,12 @@ static ErlNifFunc nif_funcs[] = {
     {"nif_query_datalog",    3, odin_nif_query_datalog,    ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"nif_query_datalog",    6, odin_nif_query_datalog,    ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"nif_compact",          2, odin_nif_compact,          ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"nif_sorted_map_seek",  5, odin_nif_sorted_map_seek,  ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"nif_sorted_map_seek",  6, odin_nif_sorted_map_seek,  ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"nif_sorted_map_seek",  7, odin_nif_sorted_map_seek,  ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"nif_sorted_map_seek",          5, odin_nif_sorted_map_seek,          ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"nif_sorted_map_seek",          6, odin_nif_sorted_map_seek,          ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"nif_sorted_map_seek",          7, odin_nif_sorted_map_seek,          ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"nif_sorted_map_seek_reverse",  5, odin_nif_sorted_map_seek_reverse,  ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"nif_sorted_map_seek_reverse",  6, odin_nif_sorted_map_seek_reverse,  ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"nif_sorted_map_seek_reverse",  7, odin_nif_sorted_map_seek_reverse,  ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"nif_bm25_search",      7, odin_nif_bm25_search,      ERL_NIF_DIRTY_JOB_CPU_BOUND}
 };
 

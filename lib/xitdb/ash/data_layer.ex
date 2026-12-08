@@ -213,13 +213,15 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       meta = %{resource: resource, collection: Info.collection!(resource)}
 
       :telemetry.span([:xitdb, :ash, :aggregate_query], meta, fn ->
-        result =
-          with_query_db(query, resource, fn db ->
-            Query.execute_aggregates(db, query, aggregates, resource)
-          end)
+        case with_query_db(query, resource, fn db ->
+               Query.execute_aggregates_with_stats(db, query, aggregates, resource)
+             end) do
+          {:ok, results, stats} ->
+            {{:ok, results}, Map.merge(meta, %{status: :ok, fast_count?: stats.fast_count?})}
 
-        status = if match?({:ok, _}, result), do: :ok, else: :error
-        {result, Map.put(meta, :status, status)}
+          {:error, _} = err ->
+            {err, Map.put(meta, :status, :error)}
+        end
       end)
     end
 

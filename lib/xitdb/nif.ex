@@ -162,6 +162,65 @@ defmodule Xitdb.NIF do
       ),
       do: :erlang.nif_error(:nif_not_loaded)
 
+  @doc """
+  Seeks in reverse order into a `Sorted_Map` (B+Tree) starting at `upper_key_or_nil` (`nil`
+  starts at the greatest key) and returns up to `limit_int` entries in descending key order
+  plus a lookahead continuation key (`prev_cursor_or_nil`).
+  """
+  @spec nif_sorted_map_seek_reverse(
+          reference(),
+          non_neg_integer(),
+          integer(),
+          binary() | nil,
+          integer()
+        ) :: {:ok, [seek_entry()], binary() | nil} | {:error, term()}
+  def nif_sorted_map_seek_reverse(
+        _db_ref,
+        _slot_tag_id,
+        _slot_val_int,
+        _upper_key_or_nil,
+        _limit_int
+      ),
+      do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec nif_sorted_map_seek_reverse(
+          reference(),
+          non_neg_integer(),
+          integer(),
+          binary() | nil,
+          integer(),
+          boolean()
+        ) :: {:ok, [seek_entry()], binary() | nil} | {:error, term()}
+  def nif_sorted_map_seek_reverse(
+        _db_ref,
+        _slot_tag_id,
+        _slot_val_int,
+        _upper_key_or_nil,
+        _limit_int,
+        _inclusive
+      ),
+      do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec nif_sorted_map_seek_reverse(
+          reference(),
+          non_neg_integer(),
+          integer(),
+          binary() | nil,
+          integer(),
+          boolean(),
+          boolean()
+        ) :: {:ok, [seek_entry()], binary() | nil} | {:error, term()}
+  def nif_sorted_map_seek_reverse(
+        _db_ref,
+        _slot_tag_id,
+        _slot_val_int,
+        _upper_key_or_nil,
+        _limit_int,
+        _inclusive,
+        _decode_children
+      ),
+      do: :erlang.nif_error(:nif_not_loaded)
+
   def nif_bm25_search(
         _db_ref,
         _root_tag_id,

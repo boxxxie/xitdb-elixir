@@ -276,6 +276,90 @@ if Code.ensure_loaded?(Ash.DataLayer) do
       end
     end
 
+    defmodule StrictAttrTenantItem do
+      use Ash.Resource,
+        domain: Xitdb.Ash.QueryTest.Domain,
+        data_layer: Xitdb.Ash.DataLayer
+
+      xitdb do
+        store PrimaryStore
+        collection :q_strict_attr_items
+      end
+
+      multitenancy do
+        strategy(:attribute)
+        attribute(:org_id)
+        global?(false)
+      end
+
+      attributes do
+        integer_primary_key(:id)
+        attribute(:org_id, :integer, allow_nil?: false, public?: true)
+        attribute(:code, :string, allow_nil?: false, public?: true)
+      end
+
+      actions do
+        defaults([:read])
+      end
+    end
+
+    defmodule ExactLiteralSample do
+      use Ash.Resource,
+        domain: Xitdb.Ash.QueryTest.Domain,
+        data_layer: Xitdb.Ash.DataLayer
+
+      xitdb do
+        store PrimaryStore
+        collection :q_exact_literals
+        index [:f]
+        index [:dt]
+        index [:a, :b]
+        index [:b, :a]
+      end
+
+      attributes do
+        uuid_primary_key(:id)
+        attribute(:f, :float, public?: true)
+        attribute(:dt, :utc_datetime, public?: true)
+        attribute(:a, :atom, public?: true)
+        attribute(:b, :atom, public?: true)
+      end
+
+      actions do
+        defaults([:read])
+      end
+    end
+
+    defmodule NestedIndexedChild do
+      use Ash.Resource,
+        domain: Xitdb.Ash.QueryTest.Domain,
+        data_layer: Xitdb.Ash.DataLayer
+
+      xitdb do
+        store PrimaryStore
+        collection :q_nested_indexed_children
+        nested_in(:q_orgs, foreign_key: :org_id, path: :indexed_children, cardinality: :many)
+        index [:tag]
+      end
+
+      attributes do
+        integer_primary_key(:id)
+        attribute(:tag, :atom, allow_nil?: false, public?: true)
+      end
+
+      relationships do
+        belongs_to :org, Xitdb.Ash.QueryTest.Org do
+          attribute_type(:integer)
+          allow_nil?(false)
+          public?(true)
+        end
+      end
+
+      actions do
+        defaults([:read])
+      end
+    end
+
     defmodule ContextTenantNote do
       use Ash.Resource,
         domain: Xitdb.Ash.QueryTest.Domain,
@@ -348,6 +432,9 @@ if Code.ensure_loaded?(Ash.DataLayer) do
         resource(Member)
         resource(ContextTenantNote)
         resource(AttrTenantItem)
+        resource(StrictAttrTenantItem)
+        resource(ExactLiteralSample)
+        resource(NestedIndexedChild)
       end
     end
 
@@ -2413,6 +2500,741 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                  |> Ash.Query.select([:id])
                  |> Ash.Query.filter(id == 101 and tier_score >= 60)
                  |> Ash.read!()
+      end
+    end
+
+    describe "nullable belongs_to `in` nil stripping" do
+      test "strips nil from `in` predicates so `[nil]` plans :empty and `[id, nil]` narrows via :pk / :secondary_index" do
+        o1 = seed!(PrimaryStore, Org, id: 1, name: "Alpha", tier: :gold, score: 10)
+        o2 = seed!(PrimaryStore, Org, id: 2, name: "Beta", tier: :silver, score: 20)
+        _o3 = seed!(PrimaryStore, Org, id: 3, name: "Gamma", tier: :bronze, score: 30)
+
+        m_nil = seed!(PrimaryStore, Member, id: 10, org_id: nil, name: "Solo", score: 5)
+        m_org = seed!(PrimaryStore, Member, id: 11, org_id: o1.id, name: "Attached", score: 15)
+
+        db = PrimaryStore.current_db()
+
+        # 1. `id in [nil]` -> :empty (0 candidates, 0 full scans)
+        q_only_nil =
+          %Xitdb.Ash.Query{
+            resource: Org,
+            domain: Domain,
+            filter: Ash.Filter.parse!(Org, id: [in: [nil]])
+          }
+
+        assert {:ok, [], stats} = Xitdb.Ash.Query.execute_with_stats(db, q_only_nil, Org)
+        assert stats.narrowing_strategy == :empty
+        assert stats.candidate_count == 0
+
+        # 2. `id in [1, nil, 2]` -> :pk (2 candidates, no full scan)
+        q_mixed_pk =
+          %Xitdb.Ash.Query{
+            resource: Org,
+            domain: Domain,
+            filter: Ash.Filter.parse!(Org, id: [in: [o1.id, nil, o2.id]])
+          }
+
+        assert {:ok, found_orgs, pk_stats} =
+                 Xitdb.Ash.Query.execute_with_stats(db, q_mixed_pk, Org)
+
+        assert pk_stats.narrowing_strategy == :pk
+        assert pk_stats.candidate_count == 2
+        assert Enum.sort(Enum.map(found_orgs, & &1.id)) == [o1.id, o2.id]
+
+        # 3. `tier in [:gold, nil]` -> :secondary_index (1 candidate, no full scan)
+        q_mixed_sec =
+          %Xitdb.Ash.Query{
+            resource: Org,
+            domain: Domain,
+            filter: Ash.Filter.parse!(Org, tier: [in: [:gold, nil]])
+          }
+
+        assert {:ok, [%{id: 1}], sec_stats} =
+                 Xitdb.Ash.Query.execute_with_stats(db, q_mixed_sec, Org)
+
+        assert sec_stats.narrowing_strategy == :secondary_index
+        assert sec_stats.candidate_count == 1
+
+        # 4. Loading nullable belongs_to `:org` on nil-FK member never triggers `:full_scan`
+        ref = make_ref()
+        parent = self()
+
+        :telemetry.attach(
+          ref,
+          [:xitdb, :ash, :query, :stop],
+          &__MODULE__.handle_scoped_telemetry/4,
+          %{parent: parent, tag: :query_meta}
+        )
+
+        on_exit(fn -> :telemetry.detach(ref) end)
+
+        loaded = Ash.load!([m_nil, m_org], [:org], domain: Domain)
+        assert [%{id: 10, org: nil}, %{id: 11, org: %{id: 1}}] = loaded
+
+        # Collect telemetry events and assert zero full_scans on Org
+        org_strategies =
+          Stream.repeatedly(fn ->
+            receive do
+              {:query_meta, %{resource: Org, narrowing_strategy: s}} -> s
+            after
+              0 -> :done
+            end
+          end)
+          |> Enum.take_while(&(&1 != :done))
+
+        refute :full_scan in org_strategies
+
+        # Loading ONLY nil-org member also triggers zero full_scans on Org
+        loaded_nil_only = Ash.load!(m_nil, [:org], domain: Domain)
+        assert loaded_nil_only.org == nil
+
+        nil_only_strategies =
+          Stream.repeatedly(fn ->
+            receive do
+              {:query_meta, %{resource: Org, narrowing_strategy: s}} -> s
+            after
+              0 -> :done
+            end
+          end)
+          |> Enum.take_while(&(&1 != :done))
+
+        refute :full_scan in nil_only_strategies
+      end
+    end
+
+    describe "ordered secondary index top-K sort/limit pushdown and fast count" do
+      test "pushes down composite prefix + desc/asc sort + limit/offset with bounded hydration and exact tie-breaking" do
+        # Seed 8 gold orgs (including ties at score 40 and a nil score) + 3 silver orgs
+        seed!(PrimaryStore, Org, id: 1, name: "G-10", tier: :gold, score: 10)
+        seed!(PrimaryStore, Org, id: 2, name: "G-20", tier: :gold, score: 20)
+        seed!(PrimaryStore, Org, id: 3, name: "G-30", tier: :gold, score: 30)
+        seed!(PrimaryStore, Org, id: 4, name: "G-40-B", tier: :gold, score: 40)
+        seed!(PrimaryStore, Org, id: 5, name: "G-40-A", tier: :gold, score: 40)
+        seed!(PrimaryStore, Org, id: 6, name: "G-50", tier: :gold, score: 50)
+        seed!(PrimaryStore, Org, id: 7, name: "G-60", tier: :gold, score: 60)
+        seed!(PrimaryStore, Org, id: 8, name: "G-Nil", tier: :gold, score: nil)
+        seed!(PrimaryStore, Org, id: 9, name: "S-100", tier: :silver, score: 100)
+        seed!(PrimaryStore, Org, id: 10, name: "S-200", tier: :silver, score: 200)
+        seed!(PrimaryStore, Org, id: 11, name: "S-300", tier: :silver, score: 300)
+
+        db = PrimaryStore.current_db()
+
+        # 1. :desc_nils_last with composite prefix [:tier, :score] + limit(2) hydrates only 2 records
+        q_desc_last = %Xitdb.Ash.Query{
+          resource: Org,
+          domain: Domain,
+          filter: Ash.Filter.parse!(Org, tier: :gold),
+          sort: [score: :desc_nils_last],
+          limit: 2
+        }
+
+        assert {:ok, [%{id: 7}, %{id: 6}], stats_desc_last} =
+                 Xitdb.Ash.Query.execute_with_stats(db, q_desc_last, Org)
+
+        assert stats_desc_last.narrowing_strategy == :ordered_index
+        assert stats_desc_last.hydrated_count == 2
+
+        # 2. Default :desc (= :desc_nils_first) returns nil first, then 60
+        q_desc_default = %Xitdb.Ash.Query{
+          resource: Org,
+          domain: Domain,
+          filter: Ash.Filter.parse!(Org, tier: :gold),
+          sort: [score: :desc],
+          limit: 2
+        }
+
+        assert {:ok, [%{id: 8}, %{id: 7}], stats_desc_def} =
+                 Xitdb.Ash.Query.execute_with_stats(db, q_desc_default, Org)
+
+        assert stats_desc_def.narrowing_strategy == :ordered_index
+        assert stats_desc_def.hydrated_count == 2
+
+        # 3. Default :asc (= :asc_nils_last) returns 10, 20 (skipping nil bucket completely)
+        q_asc_default = %Xitdb.Ash.Query{
+          resource: Org,
+          domain: Domain,
+          filter: Ash.Filter.parse!(Org, tier: :gold),
+          sort: [score: :asc],
+          limit: 2
+        }
+
+        assert {:ok, [%{id: 1}, %{id: 2}], stats_asc_def} =
+                 Xitdb.Ash.Query.execute_with_stats(db, q_asc_default, Org)
+
+        assert stats_asc_def.narrowing_strategy == :ordered_index
+        assert stats_asc_def.hydrated_count == 2
+
+        # 4. :asc_nils_first returns nil first, then 10
+        q_asc_first = %Xitdb.Ash.Query{
+          resource: Org,
+          domain: Domain,
+          filter: Ash.Filter.parse!(Org, tier: :gold),
+          sort: [score: :asc_nils_first],
+          limit: 2
+        }
+
+        assert {:ok, [%{id: 8}, %{id: 1}], stats_asc_first} =
+                 Xitdb.Ash.Query.execute_with_stats(db, q_asc_first, Org)
+
+        assert stats_asc_first.narrowing_strategy == :ordered_index
+        assert stats_asc_first.hydrated_count == 2
+
+        # 5. Tie-group boundary safety: offset 2, limit 1 on score :desc_nils_last with name :asc
+        #    Must hydrate full tie bucket (both score=40 orgs) so G-40-A wins over G-40-B!
+        q_tie = %Xitdb.Ash.Query{
+          resource: Org,
+          domain: Domain,
+          filter: Ash.Filter.parse!(Org, tier: :gold),
+          sort: [score: :desc_nils_last, name: :asc],
+          offset: 2,
+          limit: 1
+        }
+
+        assert {:ok, [%{id: 5, name: "G-40-A"}], stats_tie} =
+                 Xitdb.Ash.Query.execute_with_stats(db, q_tie, Org)
+
+        assert stats_tie.narrowing_strategy == :ordered_index
+        # 60 (1) + 50 (1) + 40-bucket (2) = 4 hydrated out of 8 gold orgs (11 total)
+        assert stats_tie.hydrated_count == 4
+
+        # 6. Range bound + reverse sort: tier == :gold and score > 10 and score <= 40, desc limit 3
+        q_range_desc = %Xitdb.Ash.Query{
+          resource: Org,
+          domain: Domain,
+          filter: Ash.Filter.parse!(Org, tier: :gold, score: [gt: 10, lte: 40]),
+          sort: [score: :desc, name: :asc],
+          limit: 3
+        }
+
+        assert {:ok, [%{id: 5}, %{id: 4}, %{id: 3}], stats_range} =
+                 Xitdb.Ash.Query.execute_with_stats(db, q_range_desc, Org)
+
+        assert stats_range.narrowing_strategy == :ordered_index
+        assert stats_range.hydrated_count == 3
+
+        # 7. Zero-hydration Ash.count! fast paths (unfiltered, overlapping indexed eq, in, empty)
+        count_ref = make_ref()
+        count_parent = self()
+
+        :telemetry.attach(
+          count_ref,
+          [:xitdb, :ash, :aggregate_query, :stop],
+          &__MODULE__.handle_scoped_telemetry/4,
+          %{parent: count_parent, tag: :fast_count_query}
+        )
+
+        on_exit(fn -> :telemetry.detach(count_ref) end)
+
+        assert Ash.count!(Org, domain: Domain) == 11
+        assert_received {:fast_count_query, %{resource: Org, fast_count?: true}}
+        assert Ash.count!(Ash.Query.filter(Org, tier == :gold), domain: Domain) == 8
+        assert_received {:fast_count_query, %{resource: Org, fast_count?: true}}
+        assert Ash.count!(Ash.Query.filter(Org, tier in [:gold, :silver]), domain: Domain) == 11
+        assert_received {:fast_count_query, %{resource: Org, fast_count?: true}}
+        assert Ash.count!(Ash.Query.filter(Org, tier == :platinum), domain: Domain) == 0
+        assert_received {:fast_count_query, %{resource: Org, fast_count?: true}}
+        assert Ash.count!(Ash.Query.filter(Org, id in [1, nil, 9]), domain: Domain) == 2
+        assert_received {:fast_count_query, %{resource: Org, fast_count?: true}}
+        assert Ash.count!(Ash.Query.filter(Org, id in [nil]), domain: Domain) == 0
+        assert_received {:fast_count_query, %{resource: Org, fast_count?: true}}
+
+        # Non-exact range filter falls back to hydrated execution (fast_count?: false)
+        assert Ash.count!(Ash.Query.filter(Org, score > 10), domain: Domain) == 9
+        assert_received {:fast_count_query, %{resource: Org, fast_count?: false}}
+
+        # 8. Exact :eq on sort_field stays on :secondary_index instead of scanning :ordered_index
+        q_eq_sort = %Xitdb.Ash.Query{
+          resource: Org,
+          domain: Domain,
+          filter: Ash.Filter.parse!(Org, tier: :gold, score: 40),
+          sort: [score: :desc, name: :asc],
+          limit: 2
+        }
+
+        assert {:ok, [%{id: 5}, %{id: 4}], eq_sort_stats} =
+                 Xitdb.Ash.Query.execute_with_stats(db, q_eq_sort, Org)
+
+        assert eq_sort_stats.narrowing_strategy == :secondary_index
+        assert eq_sort_stats.hydrated_count == 2
+
+        # 9. Trailing composite index columns do not split tie-groups on multi-key sorts
+        #    `index [:tier, :score]` has trailing `:score`; sorting by `[tier: :desc, name: :asc]`
+        #    must return `"S-100"` (lowest name among `:silver`), not whichever `:score` came first.
+        q_trailing_tie = %Xitdb.Ash.Query{
+          resource: Org,
+          domain: Domain,
+          sort: [tier: :desc, name: :asc],
+          limit: 1
+        }
+
+        assert {:ok, [%{id: 9, name: "S-100"}], _} =
+                 Xitdb.Ash.Query.execute_with_stats(db, q_trailing_tie, Org)
+
+        # 10. Non-indexable extra conjunct (out-of-i64 integer) does not produce wrong fast count
+        assert Ash.count!(
+                 Ash.Query.filter(
+                   Org,
+                   tier == :gold and score == 10 and score == 99_999_999_999_999_999_999_999_999
+                 ),
+                 domain: Domain
+               ) == 0
+
+        # 11. Attribute multitenancy with global?: false and tenant: nil never leaks cross-tenant counts
+        seed!(PrimaryStore, StrictAttrTenantItem, id: 1, org_id: 1, code: "t1")
+        seed!(PrimaryStore, StrictAttrTenantItem, id: 2, org_id: 2, code: "t2")
+
+        assert {:ok, %{count: 0}} =
+                 Xitdb.Ash.Query.execute_aggregates(
+                   PrimaryStore.current_db(),
+                   %Xitdb.Ash.Query{resource: StrictAttrTenantItem, domain: Domain, tenant: nil},
+                   [Ash.Query.Aggregate.new!(StrictAttrTenantItem, :count, :count)],
+                   StrictAttrTenantItem
+                 )
+      end
+
+      test "missing secondary index slots fall back safely instead of returning [] and backfill_indexes/3 restores O(log N + K) queries idempotently" do
+        seed!(PrimaryStore, Org, id: 1, name: "G-10", tier: :gold, score: 10)
+        seed!(PrimaryStore, Org, id: 2, name: "G-20", tier: :gold, score: 20)
+        seed!(PrimaryStore, Org, id: 3, name: "G-30", tier: :gold, score: 30)
+        seed!(PrimaryStore, Org, id: 4, name: "S-40", tier: :silver, score: 40)
+
+        # Simulate a pre-existing .xit store lacking newly declared index slots
+        {:ok, :removed} =
+          PrimaryStore.mutate(fn {db, moment} ->
+            {:ok, next_db, next_moment} =
+              Xitdb.transact_ops_with_moment(
+                db,
+                [
+                  {:rm, ".idx.q_orgs.attr_tier"},
+                  {:rm, ".idx.q_orgs.idx_tier_score"}
+                ],
+                base_moment: moment,
+                doc: "simulate missing index slots"
+              )
+
+            {:ok, {next_db, next_moment}, :removed}
+          end)
+
+        db_missing = PrimaryStore.current_db()
+        missing = Indexer.missing_indexes(db_missing, Org)
+        assert Enum.sort(Enum.map(missing, & &1.fields)) == [[:tier], [:tier, :score]]
+
+        # Attach fallback telemetry listener
+        ref = make_ref()
+        parent = self()
+
+        :telemetry.attach(
+          ref,
+          [:xitdb, :fallback, :used],
+          &__MODULE__.handle_scoped_telemetry/4,
+          %{parent: parent, tag: :fallback}
+        )
+
+        on_exit(fn -> :telemetry.detach(ref) end)
+
+        # 1. Ordered index query falls back safely instead of returning []
+        q_ord = %Xitdb.Ash.Query{
+          resource: Org,
+          domain: Domain,
+          filter: Ash.Filter.parse!(Org, tier: :gold),
+          sort: [score: :desc],
+          limit: 2
+        }
+
+        assert {:ok, [%{id: 3}, %{id: 2}], ord_stats} =
+                 Xitdb.Ash.Query.execute_with_stats(db_missing, q_ord, Org)
+
+        assert ord_stats.narrowing_strategy == :full_scan
+        assert_received {:fallback, %{reason: :ash_missing_secondary_index, resource: Org}}
+
+        # 2. Secondary index eq query falls back safely instead of returning []
+        q_sec = %Xitdb.Ash.Query{
+          resource: Org,
+          domain: Domain,
+          filter: Ash.Filter.parse!(Org, tier: :gold)
+        }
+
+        assert {:ok, gold_orgs, sec_stats} =
+                 Xitdb.Ash.Query.execute_with_stats(db_missing, q_sec, Org)
+
+        assert sec_stats.narrowing_strategy == :full_scan
+        assert Enum.sort(Enum.map(gold_orgs, & &1.id)) == [1, 2, 3]
+        assert_received {:fallback, %{reason: :ash_missing_secondary_index, resource: Org}}
+
+        # 3. Fast count falls back safely instead of returning 0
+        assert Ash.count!(Ash.Query.filter(Org, tier == :gold), domain: Domain) == 3
+
+        # 4. Backfill missing indexes in one atomic commit
+        assert {:ok,
+                %{
+                  backfilled_indexes: slots,
+                  records_scanned: 4,
+                  skipped?: false
+                }} = Indexer.backfill_indexes(PrimaryStore, Org)
+
+        assert Enum.sort(slots) == ["attr_tier", "idx_tier_score"]
+
+        # 5. Second backfill call is an idempotent no-op
+        assert {:ok, %{backfilled_indexes: [], records_scanned: 0, skipped?: true}} =
+                 Indexer.backfill_indexes(PrimaryStore, Org)
+
+        assert Indexer.missing_indexes(PrimaryStore.current_db(), Org) == []
+
+        # Drain any prior fallback messages
+        Stream.repeatedly(fn ->
+          receive do
+            {:fallback, _} -> :drained
+          after
+            0 -> :done
+          end
+        end)
+        |> Enum.take_while(&(&1 != :done))
+
+        # 6. Ordered index query now runs in O(log N + K) with bounded hydration and zero fallbacks
+        db_backfilled = PrimaryStore.current_db()
+
+        assert {:ok, [%{id: 3}, %{id: 2}], post_stats} =
+                 Xitdb.Ash.Query.execute_with_stats(db_backfilled, q_ord, Org)
+
+        assert post_stats.narrowing_strategy == :ordered_index
+        assert post_stats.hydrated_count == 2
+        refute_received {:fallback, _}
+
+        # 7. Forced targeted rebuild works cleanly
+        assert {:ok,
+                %{backfilled_indexes: ["idx_tier_score"], records_scanned: 4, skipped?: false}} =
+                 Indexer.backfill_indexes(PrimaryStore, Org,
+                   force?: true,
+                   only: [[:tier, :score]],
+                   timeout: 30_000,
+                   lease_timeout: 30_000
+                 )
+
+        assert {:ok, [%{id: 3}, %{id: 2}], _} =
+                 Xitdb.Ash.Query.execute_with_stats(PrimaryStore.current_db(), q_ord, Org)
+
+        # 8. Partial missing index (drop ONLY idx_tier_score while keeping attr_tier):
+        #    preserves :secondary_index narrowing from attr_tier and emits fallback for [:tier, :score]
+        {:ok, :removed_one} =
+          PrimaryStore.mutate(fn {db, moment} ->
+            {:ok, next_db, next_moment} =
+              Xitdb.transact_ops_with_moment(
+                db,
+                [{:rm, ".idx.q_orgs.idx_tier_score"}],
+                base_moment: moment,
+                doc: "drop only composite index"
+              )
+
+            {:ok, {next_db, next_moment}, :removed_one}
+          end)
+
+        assert {:ok, partial_orgs, partial_stats} =
+                 Xitdb.Ash.Query.execute_with_stats(PrimaryStore.current_db(), q_sec, Org)
+
+        assert partial_stats.narrowing_strategy == :secondary_index
+        assert Enum.sort(Enum.map(partial_orgs, & &1.id)) == [1, 2, 3]
+
+        assert_received {:fallback,
+                         %{
+                           reason: :ash_missing_secondary_index,
+                           resource: Org,
+                           fields: [:tier, :score]
+                         }}
+      end
+
+      test "multi-bucket residual filtering, unfiltered :ordered_index, lossy literal fast-count rejection, raw %Xitdb{} backfill, and context-tenant backfill" do
+        seed!(PrimaryStore, Org, id: 1, name: "G-10-keep", tier: :gold, score: 10)
+        seed!(PrimaryStore, Org, id: 2, name: "G-20-keep", tier: :gold, score: 20)
+        seed!(PrimaryStore, Org, id: 3, name: "G-30-skip", tier: :gold, score: 30)
+        seed!(PrimaryStore, Org, id: 4, name: "G-40-skip", tier: :gold, score: 40)
+        seed!(PrimaryStore, Org, id: 5, name: "S-50-skip", tier: :silver, score: 50)
+
+        db = PrimaryStore.current_db()
+
+        # 1. Multi-bucket residual filter: skips score=40 and score=30 buckets, stops at score=20
+        q_residual = %Xitdb.Ash.Query{
+          resource: Org,
+          domain: Domain,
+          filter: Ash.Filter.parse!(Org, tier: :gold, name: [contains: "keep"]),
+          sort: [score: :desc_nils_last],
+          limit: 1
+        }
+
+        assert {:ok, [%{id: 2, name: "G-20-keep"}], res_stats} =
+                 Xitdb.Ash.Query.execute_with_stats(db, q_residual, Org)
+
+        assert res_stats.narrowing_strategy == :ordered_index
+        # Hydrated 40, 30, 20 (= 3) and stopped before touching score=10 or silver!
+        assert res_stats.hydrated_count == 3
+
+        # 2. Unfiltered single-field :ordered_index (filter: nil)
+        q_unfiltered = %Xitdb.Ash.Query{
+          resource: Org,
+          domain: Domain,
+          sort: [tier: :desc],
+          limit: 1
+        }
+
+        assert {:ok, [%{id: 5, tier: :silver}], unf_stats} =
+                 Xitdb.Ash.Query.execute_with_stats(db, q_unfiltered, Org)
+
+        assert unf_stats.narrowing_strategy == :ordered_index
+        assert unf_stats.hydrated_count == 1
+
+        # 3. Lossy literal fast-count rejection (%Ash.CiString{} on :string attribute)
+        ci_filter = Ash.Filter.parse!(Org, name: Ash.CiString.new("g-10-keep"))
+
+        refute Xitdb.Ash.Query.Planner.filter_covered_by_eq_index?(
+                 ci_filter,
+                 Org,
+                 %{fields: [:name]},
+                 %{name: [Ash.CiString.new("g-10-keep")]}
+               )
+
+        # 4. Raw %Xitdb{} backfill_indexes/3
+        {:ok, raw_db} = Xitdb.open(backend: :memory)
+        on_exit(fn -> Xitdb.close(raw_db) end)
+
+        org_rec = %Org{id: 1, name: "RawOrg", tier: :gold, score: 77}
+        {:ok, raw_db} = Indexer.put_record(raw_db, Org, nil, org_rec)
+        {:ok, raw_db} = Xitdb.transact_ops(raw_db, [{:rm, ".idx.q_orgs.idx_tier_score"}], [])
+        assert [%{fields: [:tier, :score]}] = Indexer.missing_indexes(raw_db, Org)
+
+        assert {:ok, raw_db,
+                %{backfilled_indexes: ["idx_tier_score"], records_scanned: 1, skipped?: false}} =
+                 Indexer.backfill_indexes(raw_db, Org)
+
+        assert {:ok, raw_db, %{backfilled_indexes: [], records_scanned: 0, skipped?: true}} =
+                 Indexer.backfill_indexes(raw_db, Org)
+
+        assert Indexer.missing_indexes(raw_db, Org) == []
+
+        # 5. Context-tenant backfill_indexes/3
+        seed!(PrimaryStore, ContextTenantNote, [id: 1, code: "c1", body: "b1"], "t1")
+
+        assert {:ok, %{backfilled_indexes: [], records_scanned: 0, skipped?: true}} =
+                 Indexer.backfill_indexes(PrimaryStore, ContextTenantNote, tenant: "t1")
+      end
+
+      test "lossy float/uuid/datetime literals fall back safely, resolve_fast_count tries second covering index, and nested_in backfill works" do
+        uuid1 = "550e8400-e29b-41d4-a716-446655440001"
+        uuid2 = "550e8400-e29b-41d4-a716-446655440002"
+        dt_sec = ~U[2026-01-01 00:00:00Z]
+
+        seed!(PrimaryStore, ExactLiteralSample,
+          id: uuid1,
+          f: 1.0,
+          dt: dt_sec,
+          a: :x,
+          b: :y
+        )
+
+        seed!(PrimaryStore, ExactLiteralSample,
+          id: uuid2,
+          f: 9_007_199_254_740_992.0,
+          dt: ~U[2026-01-02 00:00:00Z],
+          a: :x,
+          b: :z
+        )
+
+        ref = make_ref()
+        parent = self()
+
+        :telemetry.attach(
+          ref,
+          [:xitdb, :ash, :aggregate_query, :stop],
+          &__MODULE__.handle_scoped_telemetry/4,
+          %{parent: parent, tag: :lit_agg}
+        )
+
+        on_exit(fn -> :telemetry.detach(ref) end)
+
+        # 1a. Large integer (> 2^53) vs :float must not use fast count
+        q_big_int = Ash.Query.filter(ExactLiteralSample, f == ^9_007_199_254_740_993)
+        assert Ash.read!(q_big_int, domain: Domain) == []
+        assert Ash.count!(q_big_int, domain: Domain) == 0
+        assert_received {:lit_agg, %{resource: ExactLiteralSample, fast_count?: false}}
+
+        # 1b. %Decimal{} vs :float must not use fast count or drop rows on :ordered_index
+        dec = Decimal.new("1.0000000000000000001")
+        q_dec_eq = Ash.Query.filter(ExactLiteralSample, f == ^dec)
+        assert Ash.read!(q_dec_eq, domain: Domain) == []
+        assert Ash.count!(q_dec_eq, domain: Domain) == 0
+        assert_received {:lit_agg, %{resource: ExactLiteralSample, fast_count?: false}}
+
+        q_dec_lt =
+          ExactLiteralSample
+          |> Ash.Query.filter(f < ^dec)
+          |> Ash.Query.sort(f: :desc)
+          |> Ash.Query.limit(2)
+
+        assert [%{id: ^uuid1}] = Ash.read!(q_dec_lt, domain: Domain)
+
+        # 1c. Uppercase UUID string vs lowercase stored UUID must not use fast count
+        upper_uuid = String.upcase(uuid1)
+        q_upper_uuid = Ash.Query.filter(ExactLiteralSample, id == ^upper_uuid)
+        assert Ash.read!(q_upper_uuid, domain: Domain) == []
+        assert Ash.count!(q_upper_uuid, domain: Domain) == 0
+        assert_received {:lit_agg, %{resource: ExactLiteralSample, fast_count?: false}}
+
+        # 1d. Sub-second DateTime vs :second-precision :utc_datetime must not use fast count
+        subsec_dt = ~U[2026-01-01 00:00:00.500000Z]
+        q_subsec = Ash.Query.filter(ExactLiteralSample, dt == ^subsec_dt)
+        assert Ash.read!(q_subsec, domain: Domain) == []
+        assert Ash.count!(q_subsec, domain: Domain) == 0
+        assert_received {:lit_agg, %{resource: ExactLiteralSample, fast_count?: false}}
+
+        # 2. resolve_fast_count falls through from missing idx_a_b to present idx_b_a
+        {:ok, :dropped_ab} =
+          PrimaryStore.mutate(fn {db, moment} ->
+            {:ok, next_db, next_moment} =
+              Xitdb.transact_ops_with_moment(
+                db,
+                [{:rm, ".idx.q_exact_literals.idx_a_b"}],
+                base_moment: moment,
+                doc: "drop first covering index"
+              )
+
+            {:ok, {next_db, next_moment}, :dropped_ab}
+          end)
+
+        assert Ash.count!(
+                 Ash.Query.filter(ExactLiteralSample, a == :x and b == :y),
+                 domain: Domain
+               ) == 1
+
+        assert_received {:lit_agg, %{resource: ExactLiteralSample, fast_count?: true}}
+
+        # 3. nested_in resource missing-index detection and idempotent backfill_indexes/2
+        parent_org = seed!(PrimaryStore, Org, id: 500, name: "ParentOrg", tier: :gold, score: 1)
+        seed!(PrimaryStore, NestedIndexedChild, id: 501, org_id: parent_org.id, tag: :alpha)
+        seed!(PrimaryStore, NestedIndexedChild, id: 502, org_id: parent_org.id, tag: :beta)
+
+        {:ok, :dropped_nested_idx} =
+          PrimaryStore.mutate(fn {db, moment} ->
+            {:ok, next_db, next_moment} =
+              Xitdb.transact_ops_with_moment(
+                db,
+                [{:rm, ".idx.q_nested_indexed_children.attr_tag"}],
+                base_moment: moment,
+                doc: "drop nested child index"
+              )
+
+            {:ok, {next_db, next_moment}, :dropped_nested_idx}
+          end)
+
+        assert [%{fields: [:tag]}] =
+                 Indexer.missing_indexes(PrimaryStore.current_db(), NestedIndexedChild)
+
+        assert {:ok, %{backfilled_indexes: ["attr_tag"], records_scanned: 2, skipped?: false}} =
+                 Indexer.backfill_indexes(PrimaryStore, NestedIndexedChild)
+
+        assert {:ok, %{backfilled_indexes: [], records_scanned: 0, skipped?: true}} =
+                 Indexer.backfill_indexes(PrimaryStore, NestedIndexedChild)
+
+        assert [%{id: 501}] =
+                 NestedIndexedChild
+                 |> Ash.Query.filter(tag == :alpha)
+                 |> Ash.read!(domain: Domain)
+      end
+
+      property ":ordered_index matches full-scan runtime_sort across random datasets, ties, nils, directions, ranges, and offset/limit" do
+        check all(
+                rows <-
+                  list_of(
+                    {member_of([:gold, :silver]), one_of([constant(nil), integer(-5..5)])},
+                    min_length: 1,
+                    max_length: 20
+                  ),
+                direction <-
+                  member_of([
+                    :asc,
+                    :desc,
+                    :asc_nils_first,
+                    :asc_nils_last,
+                    :desc_nils_first,
+                    :desc_nils_last
+                  ]),
+                offset <- integer(0..5),
+                limit <- integer(1..6),
+                min_bound <- member_of([nil, -3, 0, 2]),
+                max_bound <- member_of([nil, -1, 2, 4]),
+                max_runs: 30
+              ) do
+          {:ok, db} = Xitdb.open(backend: :memory)
+
+          try do
+            {db, all_orgs} =
+              rows
+              |> Enum.with_index(1)
+              |> Enum.reduce({db, []}, fn {{tier, score}, idx}, {acc_db, acc_recs} ->
+                rec = %Org{
+                  id: idx,
+                  name: "Org-#{String.pad_leading(Integer.to_string(idx), 2, "0")}",
+                  tier: tier,
+                  score: score
+                }
+
+                {:ok, next_db} = Indexer.put_record(acc_db, Org, nil, rec)
+                {next_db, [rec | acc_recs]}
+              end)
+
+            score_opts =
+              []
+              |> then(&if(min_bound != nil, do: Keyword.put(&1, :gte, min_bound), else: &1))
+              |> then(&if(max_bound != nil, do: Keyword.put(&1, :lte, max_bound), else: &1))
+
+            filter_kw =
+              if score_opts == [] do
+                [tier: :gold]
+              else
+                [tier: :gold, score: score_opts]
+              end
+
+            sort = [{:score, direction}, {:name, :asc}]
+
+            query = %Xitdb.Ash.Query{
+              resource: Org,
+              domain: Domain,
+              filter: Ash.Filter.parse!(Org, filter_kw),
+              sort: sort,
+              offset: offset,
+              limit: limit
+            }
+
+            {:ok, actual, stats} = Xitdb.Ash.Query.execute_with_stats(db, query, Org)
+
+            if min_bound != nil and max_bound != nil and min_bound > max_bound do
+              assert stats.narrowing_strategy == :empty
+              assert actual == []
+            else
+              assert stats.narrowing_strategy == :ordered_index
+
+              expected_ids =
+                all_orgs
+                |> Enum.filter(fn o ->
+                  o.tier == :gold and
+                    (min_bound == nil or (o.score != nil and o.score >= min_bound)) and
+                    (max_bound == nil or (o.score != nil and o.score <= max_bound))
+                end)
+                |> Ash.Actions.Sort.runtime_sort(sort, domain: Domain, rekey?: false)
+                |> Enum.drop(offset)
+                |> Enum.take(limit)
+                |> Enum.map(& &1.id)
+
+              assert Enum.map(actual, & &1.id) == expected_ids
+            end
+          after
+            Xitdb.close(db)
+          end
+        end
+      end
+    end
+
+    @doc false
+    def handle_scoped_telemetry(_event, _meas, meta, %{parent: parent, tag: tag}) do
+      if self() == parent or parent in Process.get(:"$callers", []) do
+        send(parent, {tag, meta})
       end
     end
   end

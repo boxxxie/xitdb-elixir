@@ -12,6 +12,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     alias Xitdb.TestSupport.MdmDomain
     alias Xitdb.TestSupport.MdmStore
     alias Xitdb.TestSupport.MemberProfile
+    alias Xitdb.TestSupport.Organization
     alias Xitdb.TestSupport.TableTalkSeat
 
     def capture_checkpoint do
@@ -273,6 +274,112 @@ if Code.ensure_loaded?(Ash.DataLayer) do
 
       validated = AshPhoenix.Form.validate(form, params)
       AshPhoenix.Form.submit(validated, params: params)
+    end
+
+    def list_top_organizations_desc(limit) when is_integer(limit) and limit > 0 do
+      db = MdmStore.current_db()
+
+      query = %Xitdb.Ash.Query{
+        resource: Organization,
+        domain: MdmDomain,
+        sort: [name: :desc],
+        limit: limit
+      }
+
+      {:ok, orgs, stats} = Xitdb.Ash.Query.execute_with_stats(db, query, Organization)
+      {Enum.map(orgs, & &1.name), stats}
+    end
+
+    @doc false
+    def handle_telemetry(_event, _meas, meta, %{parent: parent, tag: tag}) do
+      if self() == parent or parent in Process.get(:"$callers", []) do
+        send(parent, {tag, meta})
+      end
+    end
+
+    def count_organizations_with_telemetry do
+      ref = make_ref()
+      parent = self()
+
+      :telemetry.attach(
+        ref,
+        [:xitdb, :ash, :aggregate_query, :stop],
+        &__MODULE__.handle_telemetry/4,
+        %{parent: parent, tag: :ws_count_query}
+      )
+
+      try do
+        count = Ash.count!(Organization, domain: MdmDomain, authorize?: false)
+
+        events =
+          Stream.repeatedly(fn ->
+            receive do
+              {:ws_count_query, meta} -> meta
+            after
+              0 -> :done
+            end
+          end)
+          |> Enum.take_while(&(&1 != :done))
+
+        {count, events}
+      after
+        :telemetry.detach(ref)
+      end
+    end
+
+    def load_member_organizations_with_telemetry(profiles) when is_list(profiles) do
+      ref = make_ref()
+      parent = self()
+
+      :telemetry.attach(
+        ref,
+        [:xitdb, :ash, :query, :stop],
+        &__MODULE__.handle_telemetry/4,
+        %{parent: parent, tag: :ws_load_query}
+      )
+
+      try do
+        loaded = Ash.load!(profiles, [:organization], domain: MdmDomain, authorize?: false)
+
+        org_strategies =
+          Stream.repeatedly(fn ->
+            receive do
+              {:ws_load_query, %{resource: Organization, narrowing_strategy: s}} -> s
+              {:ws_load_query, _} -> :other
+            after
+              0 -> :done
+            end
+          end)
+          |> Enum.take_while(&(&1 != :done))
+          |> Enum.reject(&(&1 == :other))
+
+        {loaded, org_strategies}
+      after
+        :telemetry.detach(ref)
+      end
+    end
+
+    def drop_organization_name_index_slot do
+      {:ok, :dropped} =
+        MdmStore.mutate(fn {db, moment} ->
+          {:ok, next_db, next_moment} =
+            Xitdb.transact_ops_with_moment(
+              db,
+              [{:rm, ".idx.organizations.attr_name"}],
+              base_moment: moment,
+              doc: "simulate pre-upgrade missing organization name index"
+            )
+
+          {:ok, {next_db, next_moment}, :dropped}
+        end)
+
+      :ok
+    end
+
+    def backfill_organization_indexes do
+      {:ok, first_stats} = Xitdb.Ash.Indexer.backfill_indexes(MdmStore, Organization)
+      {:ok, second_stats} = Xitdb.Ash.Indexer.backfill_indexes(MdmStore, Organization)
+      {first_stats, second_stats}
     end
 
     defp maybe_filter_messaged_recipient(query, nil), do: query

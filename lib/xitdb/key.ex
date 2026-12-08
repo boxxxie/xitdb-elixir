@@ -193,6 +193,7 @@ defmodule Xitdb.Key do
   - `:min_inclusive?` — whether `:min` is inclusive (default: `true`)
   - `:max` — maximum binary key bound
   - `:max_inclusive?` — whether `:max` is inclusive (default: `true`)
+  - `:direction` — `:asc` (default) or `:desc` (reverse B+Tree seek)
   - `:page_size` — B+Tree seek batch size per NIF crossing (default: `64`)
   """
   @spec stream_range(Cursor.t(), keyword()) :: Enumerable.t()
@@ -209,6 +210,7 @@ defmodule Xitdb.Key do
     min_inc? = Keyword.get(opts, :min_inclusive?, true)
     max_key = Keyword.get(opts, :max)
     max_inc? = Keyword.get(opts, :max_inclusive?, true)
+    direction = Keyword.get(opts, :direction, :asc)
     page_size = Keyword.get(opts, :page_size, 64)
 
     if not (is_nil(prefix) or is_binary(prefix)) do
@@ -223,11 +225,56 @@ defmodule Xitdb.Key do
       raise ArgumentError, "expected :max to be a binary or nil, got: #{inspect(max_key)}"
     end
 
+    if direction not in [:asc, :desc] do
+      raise ArgumentError, "expected :direction to be :asc or :desc, got: #{inspect(direction)}"
+    end
+
     if not (is_integer(page_size) and page_size > 0) do
       raise ArgumentError,
             "expected :page_size to be a positive integer, got: #{inspect(page_size)}"
     end
 
+    case direction do
+      :asc ->
+        stream_range_asc(resolved, prefix, min_key, min_inc?, max_key, max_inc?, page_size)
+
+      :desc ->
+        stream_range_desc(resolved, prefix, min_key, min_inc?, max_key, max_inc?, page_size)
+    end
+  end
+
+  @doc """
+  Computes the smallest binary strictly greater than every binary starting with `prefix`,
+  or `nil` if `prefix` is empty or consists solely of `0xFF` bytes.
+  """
+  @spec prefix_successor(binary()) :: binary() | nil
+  def prefix_successor(<<>>), do: nil
+
+  def prefix_successor(prefix) when is_binary(prefix) do
+    size = byte_size(prefix)
+
+    case find_incrementable_byte(prefix, size - 1) do
+      nil ->
+        nil
+
+      idx ->
+        head = binary_part(prefix, 0, idx)
+        byte = :binary.at(prefix, idx) + 1
+        <<head::binary, byte::unsigned-8>>
+    end
+  end
+
+  defp find_incrementable_byte(_bin, idx) when idx < 0, do: nil
+
+  defp find_incrementable_byte(bin, idx) do
+    if :binary.at(bin, idx) < 0xFF do
+      idx
+    else
+      find_incrementable_byte(bin, idx - 1)
+    end
+  end
+
+  defp stream_range_asc(resolved, prefix, min_key, min_inc?, max_key, max_inc?, page_size) do
     start_key =
       cond do
         is_binary(min_key) and is_binary(prefix) -> max(min_key, prefix)
@@ -277,6 +324,86 @@ defmodule Xitdb.Key do
     end)
     |> Stream.map(&unwrap_seek_entry(&1, resolved))
   end
+
+  defp stream_range_desc(resolved, prefix, min_key, min_inc?, max_key, max_inc?, page_size) do
+    prefix_upper =
+      if is_binary(prefix) and prefix != <<>>, do: prefix_successor(prefix), else: nil
+
+    {start_upper, start_inc?} =
+      cond do
+        is_binary(max_key) and is_binary(prefix_upper) ->
+          if max_key < prefix_upper do
+            {max_key, max_inc?}
+          else
+            {prefix_upper, false}
+          end
+
+        is_binary(max_key) ->
+          {max_key, max_inc?}
+
+        is_binary(prefix_upper) ->
+          {prefix_upper, false}
+
+        true ->
+          {nil, true}
+      end
+
+    Stream.unfold({start_upper, start_inc?, false}, fn
+      {:done, _, _} ->
+        nil
+
+      {cur_upper, cur_inc?, _} ->
+        case NIF.nif_sorted_map_seek_reverse(
+               resolved.db_ref,
+               resolved.tag_id,
+               resolved.value,
+               cur_upper,
+               page_size,
+               cur_inc?,
+               false
+             ) do
+          {:ok, [], _prev} ->
+            nil
+
+          {:ok, chunk, prev_cursor} ->
+            next_state =
+              if prev_cursor != nil and
+                   within_lower_bound?(prev_cursor, prefix, min_key, min_inc?) do
+                {prev_cursor, true, false}
+              else
+                {:done, false, true}
+              end
+
+            {chunk, next_state}
+
+          {:error, reason} ->
+            raise Error, reason: reason
+        end
+    end)
+    |> Stream.flat_map(& &1)
+    |> Stream.take_while(fn entry ->
+      within_lower_bound?(elem(entry, 0), prefix, min_key, min_inc?)
+    end)
+    |> Stream.filter(fn entry ->
+      max_satisfied?(elem(entry, 0), max_key, max_inc?)
+    end)
+    |> Stream.map(&unwrap_seek_entry(&1, resolved))
+  end
+
+  defp within_lower_bound?(key, prefix, min_key, min_inc?) do
+    prefix_ok? =
+      case prefix do
+        nil -> true
+        <<>> -> is_binary(key)
+        p -> binary_starts_with?(key, p)
+      end
+
+    prefix_ok? and min_satisfied?(key, min_key, min_inc?)
+  end
+
+  defp max_satisfied?(_key, nil, _inc?), do: true
+  defp max_satisfied?(key, max_key, true), do: key <= max_key
+  defp max_satisfied?(key, max_key, false), do: key < max_key
 
   defp unwrap_seek_entry({key, tag_id, val}, resolved)
        when is_integer(tag_id) and is_integer(val) do
