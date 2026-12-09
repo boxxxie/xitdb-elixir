@@ -196,7 +196,8 @@ todo = Xitdb.select!(db, ~x|.users["101"].todos[1]|)
 
 ### Order-Preserving Range Keys & Struct Encoding (`Xitdb.Key`, `Xitdb.Encoder`)
 
-- Use `Xitdb.Key` (`encode_i64_be/1`, `encode_u64_be/1`, `encode_f64_be/1`, `encode_decimal_key/1`, `encode_fixed_decimal64_be/2`) when storing numeric or `> max(i64)` range keys in `:sorted_map` collections, and scan bounded windows lazily via `Xitdb.Key.stream_range/2` in `O(log N + K)`.
+- Use `Xitdb.Key` (`encode_i64_be/1`, `encode_u64_be/1`, `encode_f64_be/1`, `encode_decimal_key/1`, `encode_fixed_decimal64_be/2`) when storing numeric or `> max(i64)` range keys in `:sorted_map` collections, and scan bounded windows lazily via `Xitdb.Key.stream_range/2` (`direction: :asc | :desc`) in `O(log N + K)`.
+- **Backfill newly declared `index` slots after schema changes:** When adding a secondary `index` to an existing `.xit` store, call `Xitdb.Ash.Indexer.backfill_indexes/1,2,3` idempotently (detect missing slots via `Indexer.missing_indexes/2,3`); pre-upgrade queries fall back safely via `[:xitdb, :fallback, :used]` (`:ash_missing_secondary_index`).
 - Implement `defimpl Xitdb.Encoder, for: MyStruct` for domain structs written inside `Xitdb.transact/3`, `put_in/3`, `Xitdb.insert_at/4`, or `Xitdb.DSL.tx` blocks (`Decimal`, `Date`, `Time`, `DateTime`, `NaiveDateTime`, and `Xitdb.Ash.Types.RangedUnit` are built in). Remember Xitdb native `Tag.Uint` rejects raw integers exceeding signed `max(i64)`; use `Xitdb.Ash.Types.UnsignedInteger` or `{:tagged, "u8", <<n::unsigned-big-64>>}` for full `u64` values, and prefer `Ash.Query` over native Datalog `<`/`>` for `:tagged` or `> max(i64)` range scans.
 
 ---

@@ -133,7 +133,7 @@ Because `:sorted_map` sorts keys lexicographically by raw unsigned bytes, store 
 - `Xitdb.Key.encode_f64_be/1` — 8-byte order-preserving IEEE-754 `f64` (`-0.0` normalized to `+0.0`)
 - `Xitdb.Key.encode_decimal_key/1` — variable-length canonical scale-invariant `Decimal` key
 - `Xitdb.Key.encode_fixed_decimal64_be/2` / `decode_fixed_decimal64_be/2` — 8-byte fixed-scale `Decimal` key (`[scale: 10_000, signed?: true]`)
-- `Xitdb.Key.stream_range/2` — lazy `O(log N + K)` B+Tree range scanner over `:sorted_map` cursors via `nif_sorted_map_seek` (`:prefix`, `:min`, `:min_inclusive?`, `:max`, `:max_inclusive?`, `:page_size`)
+- `Xitdb.Key.stream_range/2` — lazy `O(log N + K)` B+Tree range scanner over `:sorted_map` cursors via `nif_sorted_map_seek` and `nif_sorted_map_seek_reverse` (`:prefix`, `:min`, `:min_inclusive?`, `:max`, `:max_inclusive?`, `:direction` `:asc | :desc`, `:page_size`), plus `Xitdb.Key.prefix_successor/1`
 
 ```elixir
 max_i64 = 9_223_372_036_854_775_807

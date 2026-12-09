@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.6.0] - 2026-12-09
+
+### Added
+- **Reverse B+Tree Seek NIF & Range Streaming (`native/xitdb_nif.odin`, `native/nif_entry.c`, `Xitdb.NIF`, `Xitdb.Key`):**
+  - Added `Xitdb.NIF.nif_sorted_map_seek_reverse/5,6,7` (`odin_nif_sorted_map_seek_reverse`) backed by `xitdb-odin`'s reverse sorted-map iterators (`cursor_iterator_sorted_reverse_from_key_init` / `cursor_iterator_sorted_reverse_from_index_init` + `cursor_iterator_prev`).
+  - Added `direction: :asc | :desc` to `Xitdb.Key.stream_range/2` and `Xitdb.Key.prefix_successor/1` for `O(log N + K)` reverse bounded and prefixed `:sorted_map` scans.
+- **Top-K `:ordered_index` Sort/Limit Pushdown & Zero-Hydration `count` (`Xitdb.Ash.Query`, `Xitdb.Ash.Query.Planner`, `Xitdb.Ash.Indexer`, `Xitdb.Ash.DataLayer`):**
+  - Added `:ordered_index` query planning and lazy bucket streaming (`Xitdb.Ash.Indexer.stream_secondary_ordered/4`) for `limit > 0` queries sorted by an indexed attribute (optionally scoped by leading equality prefix and range bounds), matching all Ash nil-ordering modes (`:asc`, `:desc`, `:asc_nils_first`, `:asc_nils_last`, `:desc_nils_first`, `:desc_nils_last`) while preserving tie-group boundaries and skipping `eval_sort`/full hydration.
+  - Added zero-hydration `Ash.count!` fast paths in `Xitdb.Ash.Query.execute_aggregates_with_stats/4` (unfiltered `count_collection/3`, exact secondary-index `count_secondary_eq/5`, `:pk`, and `:empty`), exposing `fast_count?: boolean()` on `[:xitdb, :ash, :aggregate_query, :stop]`.
+- **Idempotent Secondary Index Backfill & Missing-Slot Fallback (`Xitdb.Ash.Indexer`, `Xitdb.Ash.Query`):**
+  - Added `Xitdb.Ash.Indexer.missing_indexes/3`, `plan_backfill_indexes_ops/3`, and idempotent `backfill_indexes/1,2,3` (supporting `only:`, `force?: true`, `tenant:`, `timeout:`, and `lease_timeout:`, across top-level and `nested_in` resources).
+  - Updated `Xitdb.Ash.Query` so queries against pre-upgrade `.xit` stores lacking newly declared secondary index slots fall back safely via `Xitdb.Fallback.run(:ash_missing_secondary_index, ...)` instead of silently returning `[]`/`0` (preserving narrowing from any materialized indexes in multi-index queries).
+
+### Fixed
+- **Nullable `belongs_to` `In` `nil` Stripping (`Xitdb.Ash.Query.Planner`):**
+  - Stripped `nil` values in `extract_predicate(%In{})` instead of dropping the predicate, so `id in [nil]` plans `:empty` (`0` candidates) and `id in [1, nil, 2]` narrows via `:pk` / `:secondary_index` instead of triggering `:full_scan`s on nullable relationship loads.
+- **Exact Literal Guard for Fast Count & Range Pushdown (`Xitdb.Ash.Query.Planner`):**
+  - Tightened `exact_index_literal?/2` (and `merge_range/5`) to reject lossy `:float` literals (`%Decimal{}`, `abs(int) > 2^53`), non-lowercase `:uuid` literals, sub-second `DateTime`/`Time` literals against `:second`-precision attributes, and `%Ash.CiString{}` against `:string` attributes.
+- **`O(1)` Top-Level Collection Non-Empty Check (`Xitdb.Ash.Indexer.Storage`):**
+  - Added `Storage.top_level_non_empty?/2` using `nif_slot_entries(..., 0, 1)` (respecting `col.tx_mode`) to avoid full `:hash_map` scans in `collection_non_empty?/3`.
+
 ## [2.5.3] - 2026-12-06
 
 ### Fixed
