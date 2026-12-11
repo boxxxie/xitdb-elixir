@@ -308,6 +308,10 @@ end
 
 For spawned worker processes (such as `Task.async/1`), share the caller's checked-out sandbox via `Xitdb.Ash.TestSandbox.allow(MyApp.Store, self(), worker_pid)`.
 
+For store lifecycle, shutdown durability, and projection coordination in production OTP applications:
+- Check store liveness and flush/stop cleanly via `Store.running?/0`, `Store.flush/1`, `Store.flush!/1`, and `Store.stop/1` (`Xitdb.Ash.Store`), and add `{Xitdb.ShutdownFlusher, stores: [MyApp.Store]}` after your store children so buffered writes flush before OTP stops the store.
+- Coordinate multi-writer or CLI workloads with `Xitdb.CAS` (`expected_moment` / `expected_slots`), `Xitdb.ProcessLock` (re-entrant in-VM + OS `flock(1)` mutex), `Xitdb.CLI.WriteAccess` (`:erpc` routing or fail-closed lock probe), `Xitdb.Ash.ReconcileSerializer` (sandbox-aware per-key FIFO serializer), and `Xitdb.Ash.ProjectionCursor` (`meta.last_projected_moment` helpers).
+
 ---
 
 ## 7. Introspection & Compile-Time Guardrails

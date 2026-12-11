@@ -1,7 +1,7 @@
 defmodule Xitdb.MixProject do
   use Mix.Project
 
-  @version "2.6.0"
+  @version "2.7.0"
   @source_url "https://github.com/boxxxie/xitdb-elixir"
 
   def project do
@@ -124,6 +124,12 @@ defmodule Xitdb.MixProject do
           Xitdb.Error,
           Xitdb.Fallback
         ],
+        "Concurrency & Operations": [
+          Xitdb.CAS,
+          Xitdb.ProcessLock,
+          Xitdb.ShutdownFlusher,
+          Xitdb.CLI.WriteAccess
+        ],
         "Compression & Columnar Storage": [
           Xitdb.Compression,
           Xitdb.Compression.Dictionary,
@@ -141,6 +147,8 @@ defmodule Xitdb.MixProject do
           Xitdb.Ash.Store,
           Xitdb.Ash.Search,
           Xitdb.Ash.TestSandbox,
+          Xitdb.Ash.ReconcileSerializer,
+          Xitdb.Ash.ProjectionCursor,
           Xitdb.Ash.Info,
           Xitdb.Ash.Tx,
           Xitdb.Ash.Types.UnsignedInteger,
