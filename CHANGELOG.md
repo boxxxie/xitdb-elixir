@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.7.0] - 2026-12-11
+
+### Added
+- **Optimistic Compare-And-Swap (`Xitdb.CAS`):**
+  - Added `Xitdb.CAS.cas_opt_keys/0`, `slot_id/2`, `snapshot_slots/2`, `check_preconditions/3`, and `run_with_retry/5` supporting `:expected_moment`, `:expected_slots`, `:on_conflict`, and `:max_cas_retries` with `[:xitdb, :cas, :conflict]` telemetry events so callers can run compute outside the writer lease and validate or rebase inside the exclusive lease.
+- **Store Lifecycle Helpers & Supervised Shutdown Flushing (`Xitdb.Ash.Store`, `Xitdb.ShutdownFlusher`):**
+  - Added `Xitdb.Ash.Store.running?/1`, `flush/1,2`, `flush!/1,2`, and `stop/1,2` (and matching generated functions on `use Xitdb.Ash.Store` modules), preserving `0` ms timeouts and returning `:ok` cleanly when `:not_running` or `:noproc`.
+  - Added `Xitdb.ShutdownFlusher` (`child_spec/1`, `start_link/1`, `flush_stores/1`) with a `30_000` ms default `:shutdown` timeout, node-qualified `{name, node}` `GenServer.server()` disambiguation, and `[:xitdb, :shutdown_flusher, :error]` telemetry.
+- **Re-Entrant In-VM & OS `flock` Mutual Exclusion (`Xitdb.ProcessLock`):**
+  - Added `Xitdb.ProcessLock.with_lock/2,3` and `locked?/1,2` coordinating both in-VM ETS locks (with `:"$callers"` descendant re-entrancy, `:init` ETS heir fallback, and literal `:ets.lookup/2` / `:ets.delete_object/2` handling for wildcard keys) and non-blocking `flock(1)` OS locks across independent BEAM processes.
+- **Single-Writer CLI Routing & Fail-Closed Lock Probing (`Xitdb.CLI.WriteAccess`):**
+  - Added `Xitdb.CLI.WriteAccess.dispatch/2` and `probe_locks/2` to execute writes in-VM when local stores are active, start ephemeral distribution and route writes via `:erpc.call/5` to a running writer node when local `.xit` files are held, or probe `.xit` locks fail-closed (`:store_locked` / `:store_open_failed`) before booting locally.
+- **Per-Key Serialization & Durable Projection Cursors (`Xitdb.Ash.ReconcileSerializer`, `Xitdb.Ash.ProjectionCursor`):**
+  - Added `Xitdb.Ash.ReconcileSerializer` supervising ephemeral per-key `Registry` / `DynamicSupervisor` worker GenServers with FIFO queueing, monitored alias lease release (`release_lease/2`), `0` ms try-lock semantics, and `TestSandbox` owner scoping so `async: true` tests never contend.
+  - Added `Xitdb.Ash.ProjectionCursor.fetch/2`, `read/2`, `next_caught_up_moment/4`, and `stamp_on_db/3` for persisting `meta.last_projected_moment` across crashes.
+
+### Changed
+- **Hetzner Muex CI Sharding (`.gitlab-ci.yml`, `scripts/ci/muex_hetzner_shard.sh`):**
+  - Split `ash_runtime` (`ash_store`, `ash_data_layer`, `ash_test_sandbox`) and `concurrency` (`concurrency_lock`, `concurrency_ash`, `concurrency_cas_cli`) into per-module Hetzner shards while retaining legacy shard names, switched `muex:merge` from `needs:` to `dependencies:`, printed per-shard TSV summaries, and started `epmd -daemon` on cold Hetzner VMs for distributed `:peer` tests.
+
 ## [2.6.0] - 2026-12-09
 
 ### Added
