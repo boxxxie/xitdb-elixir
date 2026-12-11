@@ -1,0 +1,8 @@
+{
+  "track_id": "concurrency_cas_and_otp_primitives_20261210",
+  "type": "feature",
+  "status": "new",
+  "created_at": "2026-12-10T07:57:00Z",
+  "updated_at": "2026-12-10T07:57:00Z",
+  "description": "Upstream general-purpose storage concurrency, optimistic CAS, ShutdownFlusher, ReconcileSerializer, OS flock ProcessLock, single-writer CLI WriteAccess, and durable projection cursor helpers into :xitdb (~> 2.7)."
+}

@@ -8,3 +8,6 @@ Completed tracks (**Waves 0–5**, benchmark/optimization tracks, **bugfix slice
 
 - [~] **Track: Zero-Overhead Engine Architecture for Mutation Testability (`Cursor`, `Ash.Query`, `Ash.Mutator` -> `>= 82%` Overall / `>= 75%` per Engine File)**
   *Link: [./tracks/engine_mutation_architecture_20261204/](./tracks/engine_mutation_architecture_20261204/)*
+
+- [~] **Track: Concurrency, Optimistic CAS & OTP Store Primitives (`v2.7`)**
+  *Link: [./tracks/concurrency_cas_and_otp_primitives_20261210/](./tracks/concurrency_cas_and_otp_primitives_20261210/)*

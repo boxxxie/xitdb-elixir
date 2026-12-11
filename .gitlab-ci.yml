@@ -106,7 +106,12 @@ muex:shard:
           - "search"
           - "indexer"
           - "core_xitdb"
-          - "ash_runtime"
+          - "ash_store"
+          - "ash_data_layer"
+          - "ash_test_sandbox"
+          - "concurrency_lock"
+          - "concurrency_ash"
+          - "concurrency_cas_cli"
           - "remaining_storage"
           - "remaining_dsl"
   script:
@@ -122,9 +127,8 @@ muex:shard:
 
 muex:merge:
   stage: merge
-  needs:
-    - job: muex:shard
-      artifacts: true
+  dependencies:
+    - muex:shard
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUEX_CLEANUP == "1"'
       when: never
