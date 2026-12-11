@@ -31,6 +31,7 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     """
 
     use GenServer
+    require Logger
 
     alias Xitdb.Ash.{Info, LeaseError, TestSandbox}
     alias Xitdb.Ash.Store.{Backend, LeaseQueue, Snapshot}
@@ -144,6 +145,18 @@ if Code.ensure_loaded?(Ash.DataLayer) do
                 :ok | {:error, term()}
         def swap_compacted_base(compacted_db, moment \\ nil, opts \\ []),
           do: Xitdb.Ash.Store.swap_compacted_base(__MODULE__, compacted_db, moment, opts)
+
+        @spec running?() :: boolean()
+        def running?, do: Xitdb.Ash.Store.running?(__MODULE__)
+
+        @spec flush(keyword()) :: :ok | {:error, term()}
+        def flush(opts \\ []), do: Xitdb.Ash.Store.flush(__MODULE__, opts)
+
+        @spec flush!(keyword()) :: :ok
+        def flush!(opts \\ []), do: Xitdb.Ash.Store.flush!(__MODULE__, opts)
+
+        @spec stop(term()) :: :ok
+        def stop(reason \\ :normal), do: Xitdb.Ash.Store.stop(__MODULE__, reason)
       end
     end
 
@@ -234,6 +247,182 @@ if Code.ensure_loaded?(Ash.DataLayer) do
     @spec reverse_fks(module(), module()) :: [reverse_fk()]
     def reverse_fks(store, resource) when is_atom(store) and is_atom(resource) do
       Snapshot.reverse_fks(store, resource)
+    end
+
+    @doc """
+    Returns `true` if `store` is currently running.
+    """
+    @spec running?(GenServer.server()) :: boolean()
+    def running?(pid) when is_pid(pid) do
+      if node(pid) == node() do
+        Process.alive?(pid)
+      else
+        :rpc.call(node(pid), Process, :alive?, [pid]) == true
+      end
+    end
+
+    def running?({name, target_node}) when is_atom(name) and is_atom(target_node) do
+      if target_node == node() do
+        Process.whereis(name) != nil
+      else
+        is_pid(:rpc.call(target_node, Process, :whereis, [name]))
+      end
+    end
+
+    def running?(store), do: safe_whereis(store) != nil
+
+    @doc """
+    Flushes buffered writes for `store` to disk when file-backed.
+    Returns `:ok` if `store` is not running or memory-backed.
+
+    ## Options
+    - `:timeout` — optional non-negative integer or `:infinity` call timeout.
+    - `:lease_timeout` — optional non-negative integer or `:infinity` writer lease timeout.
+    """
+    @spec flush(GenServer.server(), keyword()) :: :ok | {:error, term()}
+    def flush(store, opts \\ []) when is_list(opts) do
+      mutate_opts = sanitize_timeout_opts(opts)
+
+      case resolve_store_name(store) do
+        {:ok, store_name} ->
+          run_store_flush(store_name, mutate_opts)
+
+        :not_running ->
+          :ok
+
+        {:error, _} = err ->
+          err
+      end
+    catch
+      :exit, :noproc -> :ok
+      :exit, {:noproc, _} -> :ok
+    end
+
+    defp run_store_flush(store_name, mutate_opts) do
+      case mutate(
+             store_name,
+             fn {db, moment} ->
+               case sync_store_db(db) do
+                 :ok -> {:ok, {db, moment}, :ok}
+                 {:error, _} = err -> err
+               end
+             end,
+             mutate_opts
+           ) do
+        {:ok, :ok} -> :ok
+        {:error, _} = err -> err
+      end
+    end
+
+    defp safe_whereis(store) do
+      GenServer.whereis(store)
+    rescue
+      ArgumentError -> nil
+    end
+
+    defp resolve_store_name(store) when is_atom(store) do
+      if safe_whereis(store) != nil, do: {:ok, store}, else: :not_running
+    end
+
+    defp resolve_store_name({name, target_node} = store)
+         when is_atom(name) and is_atom(target_node) do
+      if target_node == node() do
+        resolve_store_name(name)
+      else
+        if running?(store), do: {:error, {:unregistered_store, store}}, else: :not_running
+      end
+    end
+
+    defp resolve_store_name(store) do
+      case safe_whereis(store) do
+        pid when is_pid(pid) and node(pid) == node() ->
+          resolve_local_pid_name(pid, store)
+
+        pid when is_pid(pid) ->
+          if running?(pid), do: {:error, {:unregistered_store, store}}, else: :not_running
+
+        nil ->
+          :not_running
+
+        _other ->
+          {:error, {:unregistered_store, store}}
+      end
+    end
+
+    defp resolve_local_pid_name(pid, store) do
+      case Process.info(pid, :registered_name) do
+        {:registered_name, name} when is_atom(name) -> {:ok, name}
+        nil -> :not_running
+        _ -> {:error, {:unregistered_store, store}}
+      end
+    end
+
+    defp sync_store_db(%Xitdb{backend: :memory}), do: :ok
+    defp sync_store_db(%Xitdb{} = db), do: Xitdb.sync(db)
+
+    @doc """
+    Flushes buffered writes for `store` to disk, raising on failure.
+    """
+    @spec flush!(GenServer.server(), keyword()) :: :ok
+    def flush!(store, opts \\ []) when is_list(opts) do
+      case flush(store, opts) do
+        :ok ->
+          :ok
+
+        {:error, reason} ->
+          raise "Xitdb.Ash.Store flush failed for #{inspect(store)}: #{inspect(reason)}"
+      end
+    end
+
+    @doc """
+    Flushes buffered writes (best-effort) and stops `store` cleanly.
+    """
+    @spec stop(GenServer.server(), term()) :: :ok
+    def stop(store, reason \\ :normal) do
+      if running?(store) do
+        case flush(store) do
+          :ok ->
+            :ok
+
+          {:error, flush_reason} ->
+            Logger.warning(
+              "[Xitdb.Ash.Store] Failed flushing #{inspect(store)} before stop: #{inspect(flush_reason)}"
+            )
+        end
+
+        GenServer.stop(store, reason)
+      else
+        :ok
+      end
+    catch
+      :exit, :noproc -> :ok
+      :exit, {:noproc, _} -> :ok
+    end
+
+    @doc """
+    Filters `:timeout` and `:lease_timeout` options from `opts`, dropping
+    negative integers and `nil` values while preserving valid non-negative
+    integers (including `0`) and `:infinity` so invalid timeout inputs never
+    trigger spurious `LeaseError` failures.
+    """
+    @spec sanitize_timeout_opts(keyword()) :: keyword()
+    def sanitize_timeout_opts(opts) when is_list(opts) do
+      []
+      |> maybe_put_valid_timeout(:timeout, Keyword.get(opts, :timeout))
+      |> maybe_put_valid_timeout(:lease_timeout, Keyword.get(opts, :lease_timeout))
+    end
+
+    defp maybe_put_valid_timeout(acc, key, :infinity), do: Keyword.put(acc, key, :infinity)
+
+    defp maybe_put_valid_timeout(acc, key, ms) when is_integer(ms) and ms >= 0,
+      do: Keyword.put(acc, key, ms)
+
+    defp maybe_put_valid_timeout(acc, _key, nil), do: acc
+    defp maybe_put_valid_timeout(acc, _key, ms) when is_integer(ms), do: acc
+
+    defp maybe_put_valid_timeout(_acc, key, other) do
+      raise ArgumentError,
+            "expected #{inspect(key)} to be an integer, :infinity, or nil, got: #{inspect(other)}"
     end
 
     @doc """

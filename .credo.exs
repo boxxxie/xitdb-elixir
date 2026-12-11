@@ -51,7 +51,13 @@
              # ExUnit.Callbacks / ETS / GenServer cleanup boundary in TestSandbox
              "lib/xitdb/ash/test_sandbox.ex",
              # String.to_existing_atom/1 ArgumentError guard in RangedUnit
-             "lib/xitdb/ash/types/ranged_unit.ex"
+             "lib/xitdb/ash/types/ranged_unit.ex",
+             # :erpc.call/5 catch boundary for distributed CLI write routing
+             "lib/xitdb/cli/write_access.ex",
+             # Best-effort VM shutdown flush boundary across stores
+             "lib/xitdb/shutdown_flusher.ex",
+             # ETS concurrent table creation/lookup ArgumentError boundary
+             "lib/xitdb/process_lock.ex"
            ]}
         ],
         disabled: []
