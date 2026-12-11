@@ -22,7 +22,26 @@ if [ -z "${SHARD_FILES:-}" ]; then
     search)       SHARD_FILES="lib/xitdb/ash/search.ex" ;;
     indexer)      SHARD_FILES="lib/xitdb/ash/indexer.ex" ;;
     core_xitdb)        SHARD_FILES="lib/xitdb.ex,lib/xitdb/ash/codec.ex" ;;
-    ash_runtime)       SHARD_FILES="lib/xitdb/ash/data_layer.ex,lib/xitdb/ash/store.ex,lib/xitdb/ash/test_sandbox.ex" ;;
+    ash_store)        SHARD_FILES="lib/xitdb/ash/store.ex" ;;
+    ash_data_layer)   SHARD_FILES="lib/xitdb/ash/data_layer.ex" ;;
+    ash_test_sandbox) SHARD_FILES="lib/xitdb/ash/test_sandbox.ex" ;;
+    ash_runtime)      SHARD_FILES="lib/xitdb/ash/data_layer.ex,lib/xitdb/ash/store.ex,lib/xitdb/ash/test_sandbox.ex" ;;
+    concurrency_lock)
+      SHARD_FILES="lib/xitdb/process_lock.ex"
+      : "${MUEX_TEST_PATHS:=test/xitdb/process_lock_test.exs}"
+      ;;
+    concurrency_ash)
+      SHARD_FILES="lib/xitdb/ash/reconcile_serializer.ex,lib/xitdb/ash/projection_cursor.ex"
+      : "${MUEX_TEST_PATHS:=test/xitdb/ash/reconcile_serializer_test.exs,test/xitdb/ash/projection_cursor_test.exs}"
+      ;;
+    concurrency_cas_cli)
+      SHARD_FILES="lib/xitdb/cas.ex,lib/xitdb/shutdown_flusher.ex,lib/xitdb/cli/write_access.ex"
+      : "${MUEX_TEST_PATHS:=test/xitdb/cas_test.exs,test/xitdb/shutdown_flusher_test.exs,test/xitdb/cli/write_access_test.exs}"
+      ;;
+    concurrency)
+      SHARD_FILES="lib/xitdb/cas.ex,lib/xitdb/shutdown_flusher.ex,lib/xitdb/process_lock.ex,lib/xitdb/cli/write_access.ex,lib/xitdb/ash/reconcile_serializer.ex,lib/xitdb/ash/projection_cursor.ex"
+      : "${MUEX_TEST_PATHS:=test/xitdb/cas_test.exs,test/xitdb/shutdown_flusher_test.exs,test/xitdb/process_lock_test.exs,test/xitdb/cli/write_access_test.exs,test/xitdb/ash/reconcile_serializer_test.exs,test/xitdb/ash/projection_cursor_test.exs}"
+      ;;
     core_and_ash)      SHARD_FILES="lib/xitdb.ex,lib/xitdb/ash/data_layer.ex,lib/xitdb/ash/codec.ex,lib/xitdb/ash/store.ex,lib/xitdb/ash/test_sandbox.ex" ;;
     remaining_storage) SHARD_FILES="lib/xitdb/columnar.ex,lib/xitdb/columnar/page.ex,lib/xitdb/compression.ex,lib/xitdb/cache_owner.ex,lib/xitdb/ash/store/snapshot.ex,lib/xitdb/ash/store/lease_queue.ex" ;;
     remaining_dsl)     SHARD_FILES="lib/xitdb/pull.ex,lib/xitdb/selector.ex,lib/xitdb/dsl.ex,lib/xitdb/dsl/path_compiler.ex,lib/xitdb/tx_compiler.ex,lib/xitdb/ash/types/ranged_unit.ex" ;;
@@ -168,6 +187,7 @@ ssh ${SSH_OPTS} "root@${SERVER_IP}" "
   cd /root/xitdb
   export PATH=/opt/elixir/bin:/opt/otp/bin:/opt/odin:\$PATH
   export MIX_ENV=test
+  command -v epmd >/dev/null 2>&1 && epmd -daemon || true
   mix deps.get --only test >/dev/null
   mix compile --warnings-as-errors
   mix muex \
@@ -203,3 +223,4 @@ scp ${SSH_OPTS} \
   .tmp/
 
 ls -lh ".tmp/muex_${SHARD_NAME}.parquet" ".tmp/summary_${SHARD_NAME}.tsv"
+cat ".tmp/summary_${SHARD_NAME}.tsv"
