@@ -88,6 +88,9 @@ defmodule Xitdb.NIF do
 
   def nif_compact(_db_ref, _target_path), do: :erlang.nif_error(:nif_not_loaded)
 
+  def nif_fork_file(_base_path, _fork_path, _overwrite, _relative),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   @typedoc """
   Entry shape returned by `nif_sorted_map_seek/5,6,7`:
   - `{key_bin, tag_id, slot_val}` for lazy container slots (and oversized/overflow fallback when `decode_children = true`)

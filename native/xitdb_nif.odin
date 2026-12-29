@@ -11956,3 +11956,32 @@ odin_nif_bm25_search :: proc "c" (env: ErlNifEnv, argc: c.int, argv: [^]ERL_NIF_
 	}
 	return make_ok(env, nif_make_list_from_array(env, raw_data(hit_terms), c.uint(len(hit_terms))))
 }
+
+@(export)
+odin_nif_fork_file :: proc "c" (env: ErlNifEnv, argc: c.int, argv: [^]ERL_NIF_TERM) -> ERL_NIF_TERM {
+	context = runtime.default_context()
+	defer free_all(context.temp_allocator)
+
+	if argc != 4 {
+		return make_err(env, "badarg")
+	}
+	base_path, ok_b := get_string_from_binary(env, argv[0])
+	fork_path, ok_f := get_string_from_binary(env, argv[1])
+	if !ok_b || !ok_f {
+		return make_err(env, "badarg")
+	}
+	overwrite_buf: [8]u8
+	overwrite_str, ok_o := get_atom_string(env, argv[2], overwrite_buf[:])
+	relative_buf: [8]u8
+	relative_str, ok_r := get_atom_string(env, argv[3], relative_buf[:])
+	if !ok_o || !ok_r {
+		return make_err(env, "badarg")
+	}
+	overwrite := overwrite_str == "true"
+	relative := relative_str == "true"
+
+	if err := xitdb.core_fork_file_create(base_path, fork_path, overwrite, relative, context.allocator); err != nil {
+		return make_xitdb_err(env, err)
+	}
+	return ATOM_OK
+}

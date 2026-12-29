@@ -176,6 +176,19 @@ defmodule Xitdb do
                     ]
                   )
 
+  @fork_file_schema NimbleOptions.new!(
+                      overwrite: [
+                        type: :boolean,
+                        default: false,
+                        doc: "Overwrite `fork_path` if it already exists."
+                      ],
+                      relative: [
+                        type: :boolean,
+                        default: false,
+                        doc: "Store `base_path` relative to the directory containing `fork_path`."
+                      ]
+                    )
+
   @default_transact_opts NimbleOptions.validate!([], @transact_schema)
   @default_query_opts NimbleOptions.validate!([], @query_schema)
   @default_compact_opts NimbleOptions.validate!([], @compact_schema)
@@ -1599,6 +1612,34 @@ defmodule Xitdb do
   @doc "Same as `compact/2`, but raises `Xitdb.Error` on failure."
   @spec compact!(t(), keyword()) :: t()
   def compact!(%__MODULE__{} = db, opts \\ []), do: db |> compact(opts) |> Error.unwrap!()
+
+  @doc """
+  Creates a persistent zero-copy `"xif"` fork file at `fork_path` backed by the
+  committed snapshot of `base_path`.
+
+  The parent file is opened strictly read-only without locking, so concurrent
+  forks and parent reads/writes stay safe. Open the fork transparently via
+  `Xitdb.open(backend: :file | :buffered_file, path: fork_path)`.
+  """
+  @spec fork_file(Path.t(), Path.t(), keyword()) :: :ok | {:error, Error.t()}
+  def fork_file(base_path, fork_path, opts \\ [])
+      when is_binary(base_path) and is_binary(fork_path) do
+    with {:ok, validated} <- validate_opts(opts, @fork_file_schema) do
+      case NIF.nif_fork_file(base_path, fork_path, validated[:overwrite], validated[:relative]) do
+        :ok -> :ok
+        {:error, reason} -> {:error, %Error{reason: reason}}
+      end
+    end
+  end
+
+  @doc "Same as `fork_file/3`, but raises `Xitdb.Error` on failure."
+  @spec fork_file!(Path.t(), Path.t(), keyword()) :: :ok
+  def fork_file!(base_path, fork_path, opts \\ []) do
+    case fork_file(base_path, fork_path, opts) do
+      :ok -> :ok
+      {:error, %Error{} = err} -> raise err
+    end
+  end
 
   # ============================================================================
   # Access Delegation on `%Xitdb{}` (`db["users"]["alice"]`)
