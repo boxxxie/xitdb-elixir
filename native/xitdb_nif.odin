@@ -11970,15 +11970,22 @@ odin_nif_fork_file :: proc "c" (env: ErlNifEnv, argc: c.int, argv: [^]ERL_NIF_TE
 	if !ok_b || !ok_f {
 		return make_err(env, "badarg")
 	}
-	overwrite_buf: [8]u8
-	overwrite_str, ok_o := get_atom_string(env, argv[2], overwrite_buf[:])
-	relative_buf: [8]u8
-	relative_str, ok_r := get_atom_string(env, argv[3], relative_buf[:])
-	if !ok_o || !ok_r {
+	overwrite: bool
+	if argv[2] == ATOM_TRUE {
+		overwrite = true
+	} else if argv[2] == ATOM_FALSE {
+		overwrite = false
+	} else {
 		return make_err(env, "badarg")
 	}
-	overwrite := overwrite_str == "true"
-	relative := relative_str == "true"
+	relative: bool
+	if argv[3] == ATOM_TRUE {
+		relative = true
+	} else if argv[3] == ATOM_FALSE {
+		relative = false
+	} else {
+		return make_err(env, "badarg")
+	}
 
 	if err := xitdb.core_fork_file_create(base_path, fork_path, overwrite, relative, context.allocator); err != nil {
 		return make_xitdb_err(env, err)

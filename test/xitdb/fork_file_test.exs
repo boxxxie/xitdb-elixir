@@ -21,7 +21,15 @@ defmodule Xitdb.ForkFileTest do
 
     assert :ok = Xitdb.fork_file(base, fork_a)
     assert :ok = Xitdb.fork_file(base, fork_b, relative: true)
-    assert {:error, %Xitdb.Error{}} = Xitdb.fork_file(base, fork_a)
+
+    assert {:error, %Xitdb.Error{reason: target_err}} = Xitdb.fork_file(base, fork_a)
+    assert target_err =~ "Target_Not_Empty"
+
+    # Verify relative: true actually stores a relative base path in the "xif" header.
+    <<_::binary-size(28), path_len::32, _::binary-size(64), stored_rel::binary-size(path_len),
+      _::binary>> = File.read!(fork_b)
+
+    assert stored_rel == "base.xit"
 
     fork_size = File.stat!(fork_a).size
     assert fork_size > 0 and fork_size < 4096
@@ -98,5 +106,40 @@ defmodule Xitdb.ForkFileTest do
 
     assert {:error, %Xitdb.Error{}} =
              Xitdb.open(backend: :buffered_file, path: fork1, read_only: true)
+  end
+
+  test "enforces overwrite, fork_file!, empty/self paths, and strict NIF booleans", %{
+    tmp_dir: tmp_dir
+  } do
+    base = Path.join(tmp_dir, "base.xit")
+    fork = Path.join(tmp_dir, "fork.xit")
+    missing = Path.join(tmp_dir, "missing.xit")
+
+    {:ok, db} = Xitdb.open(backend: :buffered_file, path: base)
+    {:ok, db} = Xitdb.transact(db, %{"k" => "v0"})
+    :ok = Xitdb.sync(db)
+    :ok = Xitdb.close(db)
+    base_bytes = File.read!(base)
+
+    assert :ok = Xitdb.fork_file!(base, fork)
+    assert :ok = Xitdb.fork_file(base, fork, overwrite: true)
+
+    assert {:error, %Xitdb.Error{reason: :missing_path}} = Xitdb.fork_file("", fork)
+    assert {:error, %Xitdb.Error{reason: :missing_path}} = Xitdb.fork_file(base, "")
+
+    assert {:error, %Xitdb.Error{reason: :invalid_options}} =
+             Xitdb.fork_file(base, base, overwrite: true)
+
+    assert File.read!(base) == base_bytes
+
+    assert {:error, %Xitdb.Error{reason: :invalid_options}} =
+             Xitdb.fork_file(base, fork, unknown: true)
+
+    assert {:error, :badarg} = Xitdb.NIF.nif_fork_file(base, fork, :yes, false)
+    assert {:error, :badarg} = Xitdb.NIF.nif_fork_file(base, fork, false, nil)
+
+    assert_raise Xitdb.Error, fn ->
+      Xitdb.fork_file!(missing, Path.join(tmp_dir, "never.xit"))
+    end
   end
 end

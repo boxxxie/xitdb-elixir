@@ -1620,14 +1620,36 @@ defmodule Xitdb do
   The parent file is opened strictly read-only without locking, so concurrent
   forks and parent reads/writes stay safe. Open the fork transparently via
   `Xitdb.open(backend: :file | :buffered_file, path: fork_path)`.
+
+  ## Options
+  #{NimbleOptions.docs(@fork_file_schema)}
   """
   @spec fork_file(Path.t(), Path.t(), keyword()) :: :ok | {:error, Error.t()}
   def fork_file(base_path, fork_path, opts \\ [])
       when is_binary(base_path) and is_binary(fork_path) do
     with {:ok, validated} <- validate_opts(opts, @fork_file_schema) do
-      case NIF.nif_fork_file(base_path, fork_path, validated[:overwrite], validated[:relative]) do
-        :ok -> :ok
-        {:error, reason} -> {:error, %Error{reason: reason}}
+      cond do
+        base_path == "" or fork_path == "" ->
+          {:error,
+           %Error{reason: :missing_path, details: %{base_path: base_path, fork_path: fork_path}}}
+
+        Path.expand(base_path) == Path.expand(fork_path) ->
+          {:error,
+           %Error{
+             reason: :invalid_options,
+             details: %{message: "fork_path must differ from base_path"}
+           }}
+
+        true ->
+          case NIF.nif_fork_file(
+                 base_path,
+                 fork_path,
+                 validated[:overwrite],
+                 validated[:relative]
+               ) do
+            :ok -> :ok
+            {:error, reason} -> {:error, %Error{reason: reason}}
+          end
       end
     end
   end
