@@ -10,7 +10,7 @@ defmodule Xitdb.MixProject do
       version: @version,
       elixir: "~> 1.19",
       elixirc_paths: elixirc_paths(Mix.env()),
-      consolidate_protocols: Mix.env() != :test,
+      consolidate_protocols: Mix.env() == :prod,
       test_pattern: "*_{test,spec}.exs",
       test_load_filters: [~r/_(test|spec)\.exs$/],
       compilers: [:odin_nif] ++ Mix.compilers(),
